@@ -1,0 +1,212 @@
+#include "catalog.hpp"
+#include "config.hpp"
+#include "downloader.hpp"
+#include "input.hpp"
+#include "pkg_installer.hpp"
+#include "theme.hpp"
+#include "ui.hpp"
+#include "web_bridge.hpp"
+
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <curl/curl.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#if defined(__PS4__) || defined(__ORBIS__)
+#include <orbis/SystemService.h>
+#include <orbis/Sysmodule.h>
+#endif
+
+namespace {
+
+#if !defined(__PS4__) && !defined(__ORBIS__)
+void save_renderer_bmp(SDL_Renderer* r, const std::string& path) {
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, theme::SCREEN_W, theme::SCREEN_H, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return;
+    if (SDL_RenderReadPixels(r, nullptr, SDL_PIXELFORMAT_ARGB8888, surf->pixels, surf->pitch) == 0) {
+        SDL_SaveBMP(surf, path.c_str());
+    }
+    SDL_FreeSurface(surf);
+}
+#endif
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+#if defined(__PS4__) || defined(__ORBIS__)
+    sceSystemServiceHideSplashScreen();
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_FREETYPE_OL);
+#endif
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    pkg_installer::init();
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    if (TTF_Init() != 0) {
+        std::fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    std::string preview_dir;
+#if !defined(__PS4__) && !defined(__ORBIS__)
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--preview-screenshots") == 0) {
+            preview_dir = argv[i + 1];
+        }
+    }
+#endif
+
+    Uint32 win_flags = SDL_WINDOW_SHOWN;
+#if defined(__PS4__) || defined(__ORBIS__)
+    win_flags |= SDL_WINDOW_FULLSCREEN;
+#endif
+
+    SDL_Window* window = SDL_CreateWindow(
+        "PS4 PKG Store",
+        SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED,
+        theme::SCREEN_W,
+        theme::SCREEN_H,
+        win_flags
+    );
+    if (!window) {
+        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_Renderer* renderer = SDL_CreateRenderer(
+        window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
+    );
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!renderer) {
+        std::fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_RenderSetLogicalSize(renderer, theme::SCREEN_W, theme::SCREEN_H);
+
+    // Load config, catalog, persistent resumable download manager, and LAN Web Bridge
+    AppConfig cfg = config::load();
+    CatalogManager catalog(cfg.data_dir);
+    DownloadManager dl(cfg);
+    WebBridgeServer bridge(cfg, dl, catalog);
+
+    dl.start();
+    bridge.start(cfg.web_bridge_port);
+    catalog.fetch_async(cfg.active_source_url(), cfg.active_source_name());
+
+    AppUI ui(cfg, catalog, dl, bridge);
+    if (!ui.init(renderer, config::resolve_assets_dir())) {
+        std::fprintf(stderr, "UI init failed (check assets/fonts/Tajawal-*.ttf)\n");
+        bridge.stop();
+        dl.stop();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+#if !defined(__PS4__) && !defined(__ORBIS__)
+    if (!preview_dir.empty()) {
+        config::ensure_dir(preview_dir);
+        uint32_t t = SDL_GetTicks();
+
+        // 1. Store tab (Arabic Matte Grain)
+        ui.set_tab(AppTab::Store);
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/01_store.bmp");
+
+        // 2. Package Details Modal
+        ui.open_first_modal_for_preview();
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/02_modal.bmp");
+
+        // 3. Downloads tab (with sample paused & active items if empty)
+        ui.set_tab(AppTab::Downloads);
+        if (dl.tasks_snapshot().empty()) {
+            std::string id1 = dl.enqueue("أبولو لإدارة التخزينات (Apollo Save Tool)", "http://127.0.0.1:1/apollo.pkg", "APOL00004", 47185920ULL);
+            dl.pause_task(id1);
+            std::string id2 = dl.enqueue("مدير الألعاب Itemzflow Game Manager", "http://127.0.0.1:1/itemzflow.pkg", "ITEM00001", 100663296ULL);
+            dl.pause_task(id2);
+        }
+        ui.show_toast("تم استئناف التحميلات تلقائياً من آخر بايت", t);
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/03_downloads.bmp");
+
+        // 4. Web Bridge + Live QR tab
+        ui.set_tab(AppTab::WebBridge);
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/04_web_bridge.bmp");
+
+        // 5. Settings + Disclaimer tab
+        ui.set_tab(AppTab::Settings);
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/05_settings.bmp");
+
+        ui.shutdown();
+        bridge.stop();
+        dl.stop();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        TTF_Quit();
+        SDL_Quit();
+        pkg_installer::shutdown();
+        curl_global_cleanup();
+        return 0;
+    }
+#endif
+
+    InputManager input;
+    input.init();
+
+    bool running = true;
+    while (running) {
+        uint32_t now_ms = SDL_GetTicks();
+        InputAction act = input.poll(now_ms);
+        if (act == InputAction::Quit) {
+            running = false;
+            break;
+        }
+        if (act != InputAction::None) {
+            ui.handle_input(act, now_ms);
+        }
+
+        ui.render(now_ms);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+
+    input.shutdown();
+    ui.shutdown();
+    bridge.stop();
+    dl.stop();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    TTF_Quit();
+    SDL_Quit();
+    pkg_installer::shutdown();
+    curl_global_cleanup();
+    return 0;
+}

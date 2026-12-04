@@ -1,0 +1,8 @@
+build/
+data/
+*.o
+*.elf
+*.oelf
+*.gp4
+*.tmp
+.DS_Store

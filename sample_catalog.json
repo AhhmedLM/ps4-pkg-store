@@ -1,0 +1,62 @@
+{
+  "store_name": "PS4 Homebrew Open Catalog",
+  "version": "1.0",
+  "packages": [
+    {
+      "id": "apollo-ps4",
+      "title": "Apollo Save Tool",
+      "title_ar": "أبولو لإدارة التخزينات",
+      "title_id": "APOL00004",
+      "version": "v1.8.0",
+      "category": "Tools",
+      "author": "bucanero",
+      "size_bytes": 47185920,
+      "size_label": "45.0 MB",
+      "description": "Manage, backup, decrypt, and resign PS4 save files directly on console.",
+      "description_ar": "أداة احترافية لنسخ وفك تشفير وتوقيع ملفات حفظ الألعاب على PS4 مباشرة.",
+      "pkg_url": "https://github.com/bucanero/apollo-ps4/releases/latest/download/apollo-ps4.pkg"
+    },
+    {
+      "id": "goldhen-cheats",
+      "title": "GoldHEN Cheat Manager",
+      "title_ar": "مدير شفرات GoldHEN",
+      "title_id": "CUSA00100",
+      "version": "v1.2.0",
+      "category": "Tools",
+      "author": "bucanero",
+      "size_bytes": 33554432,
+      "size_label": "32.0 MB",
+      "description": "Download and manage GoldHEN cheat databases directly on PS4.",
+      "description_ar": "تحميل وتحديث وإدارة قواعد بيانات شفرات GoldHEN مباشرة من الجهاز.",
+      "pkg_url": "https://github.com/GoldHEN/GoldHEN_Cheat_Manager/releases/latest/download/GoldHEN_Cheat_Manager.pkg"
+    },
+    {
+      "id": "itemzflow",
+      "title": "Itemzflow Game Manager",
+      "title_ar": "مدير الألعاب Itemzflow",
+      "title_id": "ITEM00001",
+      "version": "v1.12",
+      "category": "Apps",
+      "author": "LightningMods",
+      "size_bytes": 100663296,
+      "size_label": "96.0 MB",
+      "description": "Modern PS4 homebrew launcher, file manager, and cover manager.",
+      "description_ar": "واجهة تشغيل وإدارة ألعاب PS4 مفتوحة المصدر مع إدارة الملفات والأغلفة.",
+      "pkg_url": "https://github.com/LightningMods/Itemzflow/releases/latest/download/Itemzflow.pkg"
+    },
+    {
+      "id": "hb-store",
+      "title": "Homebrew Store (PKG-Zone)",
+      "title_ar": "متجر الهومبرو HB-Store",
+      "title_id": "NPXS39041",
+      "version": "v2.05",
+      "category": "Apps",
+      "author": "LightningMods",
+      "size_bytes": 81788928,
+      "size_label": "78.0 MB",
+      "description": "Community Homebrew Store for open-source PS4 utilities and emulators.",
+      "description_ar": "متجر المجتمع الرسمي لتحميل تطبيقات وأدوات ومحاكيات PS4 مفتوحة المصدر.",
+      "pkg_url": "https://pkg-zone.com/Store-R2.pkg"
+    }
+  ]
+}

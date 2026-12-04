@@ -1,0 +1,31 @@
+name: Build PS4 PKG
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ps4-pkg:
+    runs-on: ubuntu-latest
+    container:
+      image: xfangfang/pacbrew:latest
+      options: --entrypoint /bin/bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & Validate PS4 .pkg
+        run: |
+          source /opt/pacbrew/ps4/openorbis/ps4vars.sh
+          make pkg
+          ls -lh dist/PS4_PKG_Store.pkg
+
+      - name: Upload PS4 PKG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4_PKG_Store
+          path: dist/PS4_PKG_Store.pkg
+          if-no-files-found: error
