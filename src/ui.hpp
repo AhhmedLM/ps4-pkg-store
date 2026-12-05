@@ -5,6 +5,7 @@
 #include "downloader.hpp"
 #include "input.hpp"
 #include "lan_share.hpp"
+#include "updater.hpp"
 #include "web_bridge.hpp"
 
 #include <SDL2/SDL.h>
@@ -91,6 +92,8 @@ private:
     DownloadManager& dl_;
     WebBridgeServer& bridge_;
     LanShareManager& lan_;
+    AppUpdater updater_{APP_VERSION_STR};
+    bool update_toast_shown_ = false;
 
     SDL_Renderer* r_ = nullptr;
     SDL_Texture* bg_tex_ = nullptr;

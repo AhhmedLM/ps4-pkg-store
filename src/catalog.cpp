@@ -249,10 +249,9 @@ void CatalogManager::fetch_async(const std::string& source_url, const std::strin
     if (loading_.exchange(true)) {
         return; // already loading
     }
-    if (worker_.joinable()) {
-        worker_.join();
-    }
-    worker_ = std::thread(&CatalogManager::worker_fetch, this, source_url, source_name);
+    worker_.start([this, source_url, source_name]() {
+        worker_fetch(source_url, source_name);
+    });
 }
 
 void CatalogManager::worker_fetch(std::string source_url, std::string source_name) {

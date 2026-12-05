@@ -248,7 +248,7 @@ void DownloadManager::start() {
     stream_proxy_.start(cfg_.stream_proxy_port);
     load_queue();
     if (!worker_.joinable()) {
-        worker_ = std::thread(&DownloadManager::worker_loop, this);
+        worker_.start([this]() { worker_loop(); });
     }
 }
 

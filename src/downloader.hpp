@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "stream_proxy.hpp"
+#include "thread_util.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -126,5 +127,5 @@ private:
     std::atomic<bool> stop_flag_{false};
     std::string cancel_current_id_;
     std::string pause_current_id_;
-    std::thread worker_;
+    thread_util::JoinableThread worker_;
 };

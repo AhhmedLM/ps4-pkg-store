@@ -260,10 +260,12 @@ size_t probe_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 
 #if defined(__PS4__) || defined(__ORBIS__)
 bool g_net_ready = false;
+bool g_user_service_ready = false;
 bool g_installer_tried = false;
 bool g_bgft_ready = false;
 bool g_appinst_ready = false;
 void* g_bgft_heap = nullptr;
+std::mutex g_init_mtx;
 constexpr size_t BGFT_HEAP_SIZE = 1 * 1024 * 1024;
 
 fn_sceBgftServiceIntInit p_bgft_init = nullptr;
@@ -288,11 +290,26 @@ fn_sceAppInstUtilAppUnInstallPat p_appinst_uninst_pat = nullptr;
 fn_sceAppInstUtilAppUnInstallAddcont p_appinst_uninst_ac = nullptr;
 
 void ensure_installer_modules_loaded() {
+    std::lock_guard<std::mutex> lk(g_init_mtx);
     if (g_installer_tried) return;
     g_installer_tried = true;
 
+    // Load all internal PS4 sysmodule dependencies required by BGFT & AppInstUtil
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSCORE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NP_COMMON);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
+
+    if (!g_user_service_ready) {
+        int32_t urc = sceUserServiceInitialize(nullptr);
+        if (urc == 0 || urc == static_cast<int32_t>(0x80960003)) { // 0x80960003 = already initialized
+            g_user_service_ready = true;
+        }
+    }
 
     int appinst_mod = sceKernelLoadStartModule("/system/common/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (appinst_mod < 0) {
@@ -305,8 +322,11 @@ void ensure_installer_modules_loaded() {
         sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstall", reinterpret_cast<void**>(&p_appinst_uninst));
         sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallPat", reinterpret_cast<void**>(&p_appinst_uninst_pat));
         sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallAddcont", reinterpret_cast<void**>(&p_appinst_uninst_ac));
-        if (p_appinst_init && p_appinst_install && p_appinst_init() == 0) {
-            g_appinst_ready = true;
+        if (p_appinst_init && p_appinst_install) {
+            int32_t arc = p_appinst_init();
+            if (arc == 0 || arc == static_cast<int32_t>(0x80A30001)) {
+                g_appinst_ready = true;
+            }
         }
     }
 
@@ -585,12 +605,15 @@ void shutdown_sim_tasks() {
 
 bool init() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (g_net_ready) return true;
-    g_net_ready = true;
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
-    sceNetInit();
-    sceNetCtlInit();
+    if (!g_net_ready) {
+        g_net_ready = true;
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
+        sceNetInit();
+        sceNetCtlInit();
+    }
+    // Load UserService + AppInstUtil + BGFT on the main thread at startup (never on a tiny worker stack)
+    ensure_installer_modules_loaded();
     return true;
 #else
     return true;
@@ -887,10 +910,10 @@ StreamInstallResult register_and_start_stream(
         params.contentExUrl = nullptr;
         params.contentName = title.c_str();
         params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
-        params.skuId = "";
+        params.skuId = nullptr;
         params.option = opt_flags;
         params.playgoScenarioId = "0";
-        params.releaseDate = "";
+        params.releaseDate = nullptr;
         params.packageType = meta.package_type_str.c_str();
         params.packageSubType = "";
         params.packageSize = meta.effective_size();

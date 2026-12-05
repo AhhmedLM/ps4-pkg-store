@@ -1,8 +1,10 @@
 #include "stream_proxy.hpp"
 #include "pkg_installer.hpp"
+#include "thread_util.hpp"
 #include "../third_party/json.hpp"
 
 #include <algorithm>
+#include <vector>
 #include <arpa/inet.h>
 #include <cctype>
 #include <chrono>
@@ -574,11 +576,14 @@ void StreamProxy::accept_loop() {
 #endif
 
         active_workers_.fetch_add(1);
-        std::thread([this, cfd]() {
-            handle_client(cfd);
+        if (!thread_util::spawn_detached([this, cfd]() {
+                handle_client(cfd);
+                close(cfd);
+                active_workers_.fetch_sub(1);
+            })) {
             close(cfd);
             active_workers_.fetch_sub(1);
-        }).detach();
+        }
     }
 }
 
@@ -894,16 +899,16 @@ void StreamProxy::serve_local_file(
         return;
     }
 
-    char buf[65536];
+    std::vector<char> buf(65536);
     uint64_t remaining = send_len;
     uint64_t window = 0;
     auto last_tick = std::chrono::steady_clock::now();
 
     while (running_.load() && remaining > 0) {
-        size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
-        size_t rd = std::fread(buf, 1, chunk, fp);
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
+        size_t rd = std::fread(buf.data(), 1, chunk, fp);
         if (rd == 0) break;
-        if (!send_all(client_fd, buf, rd)) break;
+        if (!send_all(client_fd, buf.data(), rd)) break;
         remaining -= rd;
         window += rd;
 

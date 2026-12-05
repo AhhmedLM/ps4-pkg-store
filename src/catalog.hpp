@@ -1,10 +1,11 @@
 #pragma once
 
+#include "thread_util.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 struct CatalogItem {
@@ -59,5 +60,5 @@ private:
     std::string active_name_;
     std::string status_msg_;
     std::atomic<bool> loading_{false};
-    std::thread worker_;
+    thread_util::JoinableThread worker_;
 };

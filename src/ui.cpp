@@ -555,23 +555,47 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
             show_toast(tr("تم تحديث عنوان الشبكة", "Network IP refreshed"), now_ms);
         }
     } else if (tab_ == AppTab::Settings) {
-        constexpr int SETTINGS_COUNT = 6;
+        constexpr int SETTINGS_COUNT = 7;
         if (act == InputAction::Down) settings_sel_ = (settings_sel_ + 1) % SETTINGS_COUNT;
         else if (act == InputAction::Up) settings_sel_ = (settings_sel_ + SETTINGS_COUNT - 1) % SETTINGS_COUNT;
-        else if (act == InputAction::Cross || act == InputAction::Left || act == InputAction::Right) {
+        else if (act == InputAction::Triangle) {
+            update_toast_shown_ = false;
+            updater_.check_async();
+            show_toast(tr("جاري فحص التحديثات من GitHub...", "Checking GitHub for updates..."), now_ms);
+        } else if (act == InputAction::Cross || act == InputAction::Left || act == InputAction::Right) {
             int delta = (act == InputAction::Left) ? -1 : 1;
             switch (settings_sel_) {
-                case 0: // Language
+                case 0: { // Check Update / Install Update from GitHub
+                    UpdateInfo u = updater_.snapshot();
+                    if (u.update_available && !u.download_url.empty()) {
+                        dl_.enqueue(
+                            "PS4 PKG Store " + u.latest_version,
+                            u.download_url,
+                            "PKGS00001",
+                            0
+                        );
+                        tab_ = AppTab::Downloads;
+                        dl_sel_ = 0;
+                        dl_scroll_ = 0;
+                        show_toast(tr("بدأ تحميل وتثبيت التحديث الجديد!", "Downloading & installing update!"), now_ms);
+                    } else if (!u.checking) {
+                        update_toast_shown_ = false;
+                        updater_.check_async();
+                        show_toast(tr("جاري فحص التحديثات من GitHub...", "Checking GitHub for updates..."), now_ms);
+                    }
+                    return;
+                }
+                case 1: // Language
                     cfg_.language = cfg_.is_arabic() ? "en" : "ar";
                     break;
-                case 1: // Active Store Source
+                case 2: // Active Store Source
                     if (!cfg_.sources.empty()) {
                         int sz = static_cast<int>(cfg_.sources.size());
                         cfg_.active_source_index = (cfg_.active_source_index + sz + delta) % sz;
                         catalog_.fetch_async(cfg_.active_source_url(), cfg_.active_source_name());
                     }
                     break;
-                case 2: // Storage location (Internal HDD vs USB0)
+                case 3: // Storage location (Internal HDD vs USB0)
                     if (cfg_.download_dir.find("/mnt/usb0") != std::string::npos) {
                         cfg_.download_dir = cfg_.data_dir + "/pkgs";
                     } else {
@@ -579,13 +603,13 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
                     }
                     config::ensure_dir(cfg_.download_dir);
                     break;
-                case 3:
+                case 4:
                     cfg_.stream_install = !cfg_.stream_install;
                     break;
-                case 4:
+                case 5:
                     cfg_.auto_delete_after_install = !cfg_.auto_delete_after_install;
                     break;
-                case 5:
+                case 6:
                     cfg_.auto_resume_on_boot = !cfg_.auto_resume_on_boot;
                     break;
             }
@@ -603,6 +627,25 @@ void AppUI::render(uint32_t now_ms) {
     }
     std::string dl_toast = dl_.last_toast();
     if (!dl_toast.empty()) show_toast(dl_toast, now_ms);
+
+    // Notify user once when an async GitHub update check finishes
+    if (!update_toast_shown_) {
+        UpdateInfo u = updater_.snapshot();
+        if (u.checked && !u.checking) {
+            update_toast_shown_ = true;
+            if (!u.error.empty()) {
+                show_toast(tr("فشل فحص التحديثات: ", "Update check failed: ") + u.error, now_ms);
+            } else if (u.update_available) {
+                show_toast(cfg_.is_arabic()
+                    ? ("تحديث جديد متوفر: " + u.latest_version + " — اضغط × للتحميل فوراً")
+                    : ("Update available: " + u.latest_version + " — Press X to install"), now_ms);
+            } else {
+                show_toast(cfg_.is_arabic()
+                    ? (std::string("أنت على أحدث إصدار (v") + APP_VERSION_STR + ")")
+                    : (std::string("You are on the latest version (v") + APP_VERSION_STR + ")"), now_ms);
+            }
+        }
+    }
 
     // 1. Always clear framebuffer to dark obsidian first, then draw Matte Grain backdrop
     SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_NONE);
@@ -1247,7 +1290,24 @@ void AppUI::render_settings_tab(uint32_t) {
         bool is_toggle;
     };
 
+    UpdateInfo uinfo = updater_.snapshot();
+    std::string upd_val;
+    bool upd_highlight = false;
+    if (uinfo.checking) {
+        upd_val = tr("جاري الفحص...", "Checking...");
+    } else if (uinfo.update_available) {
+        upd_val = tr("تثبيت ", "Install ") + uinfo.latest_version;
+        upd_highlight = true;
+    } else if (uinfo.checked && uinfo.error.empty()) {
+        upd_val = tr("محدّث (v", "Up to date (v") + std::string(APP_VERSION_STR) + ")";
+    } else {
+        upd_val = tr("فحص التحديثات", "Check Update");
+        upd_highlight = true;
+    }
+
     std::vector<SettingRow> rows = {
+        { tr("تحديث التطبيق من GitHub (Check Update)", "Check App Update (GitHub)"),
+          upd_val, upd_highlight, true },
         { tr("لغة الواجهة", "Interface Language"),
           cfg_.is_arabic() ? "العربية (Arabic)" : "English (الإنجليزية)", true, false },
         { tr("مصدر المعرض النشط", "Active Store Catalog"),
@@ -1265,8 +1325,8 @@ void AppUI::render_settings_tab(uint32_t) {
           cfg_.auto_resume_on_boot ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.auto_resume_on_boot, true }
     };
 
-    const int row_h = 96;
-    const int row_gap = 16;
+    const int row_h = 84;
+    const int row_gap = 12;
     for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
         int ry = y0 + i * (row_h + row_gap);
         bool focused = (i == settings_sel_);
@@ -1277,9 +1337,9 @@ void AppUI::render_settings_tab(uint32_t) {
         draw_rounded_box(x0, ry, left_w, row_h, 16, focused ? theme::SURFACE_HOVER : theme::SURFACE_BASE);
         draw_rounded_border(x0, ry, left_w, row_h, 16, focused ? theme::ACCENT : theme::BORDER_DIM, focused ? 2 : 1);
 
-        draw_text(F_MD, rows[i].label, ar ? (x0 + left_w - 28) : (x0 + 28), ry + 32, theme::TEXT_PRIMARY, ar ? 2 : 0);
+        draw_text(F_MD, rows[i].label, ar ? (x0 + left_w - 28) : (x0 + 28), ry + 26, theme::TEXT_PRIMARY, ar ? 2 : 0);
 
-        int pill_w = rows[i].is_toggle ? 156 : 380;
+        int pill_w = (i == 0) ? 240 : (rows[i].is_toggle ? 156 : 380);
         int pill_x = ar ? (x0 + 24) : (x0 + left_w - pill_w - 24);
         SDL_Color pbg = rows[i].is_toggle
             ? (rows[i].is_on ? SDL_Color{18, 52, 34, 255} : theme::SURFACE_ELEVATED)
@@ -1288,8 +1348,13 @@ void AppUI::render_settings_tab(uint32_t) {
             ? (rows[i].is_on ? theme::ACCENT_BRIGHT : theme::TEXT_MUTED)
             : theme::ACCENT_BRIGHT;
         SDL_Color pbd = (rows[i].is_toggle && rows[i].is_on) ? theme::ACCENT : theme::BORDER_SUBTLE;
+        if (i == 0 && uinfo.update_available) {
+            pbg = theme::ACCENT;
+            pfg = theme::TEXT_ON_ACCENT;
+            pbd = theme::ACCENT_BRIGHT;
+        }
 
-        draw_pill(pill_x, ry + 26, pill_w, 44, pbg, pbd, F_XS, truncate_utf8(rows[i].value, 36), pfg);
+        draw_pill(pill_x, ry + 20, pill_w, 44, pbg, pbd, F_XS, truncate_utf8(rows[i].value, 36), pfg);
     }
 
     // Right Top Card: Storage Gauge
@@ -1334,7 +1399,7 @@ void AppUI::render_settings_tab(uint32_t) {
         draw_text(F_SM, "native BGFT for faster speed and 1x HDD space.", rtx, disc_y + 204, theme::TEXT_MUTED, 0);
     }
 
-    draw_text(F_XS, "PS4 PKG Store v2.0.0  •  BGFT Direct Stream-Install", rtx, disc_y + disc_h - 46, theme::ACCENT, ralign);
+    draw_text(F_XS, std::string("PS4 PKG Store v") + APP_VERSION_STR + "  •  BGFT Direct Stream-Install", rtx, disc_y + disc_h - 46, theme::ACCENT, ralign);
 }
 
 void AppUI::render_detail_modal(uint32_t) {

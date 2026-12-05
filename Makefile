@@ -1,6 +1,6 @@
 TITLE       := PS4 PKG Store
 VERSION     := 01.00
-APP_VER     := 01.20
+APP_VER     := 01.30
 TITLE_ID    := PKGS00001
 CONTENT_ID  := IV0000-PKGS00001_00-PS4PKGSTORE00001
 PKG_OUT     := PS4_PKG_Store.pkg
@@ -13,6 +13,7 @@ SRCS := \
 	src/stream_proxy.cpp \
 	src/downloader.cpp \
 	src/lan_share.cpp \
+	src/updater.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp \
 	src/input.cpp \
@@ -26,6 +27,7 @@ CORE_SRCS := \
 	src/stream_proxy.cpp \
 	src/downloader.cpp \
 	src/lan_share.cpp \
+	src/updater.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp
 
