@@ -85,22 +85,27 @@ struct BgftTaskProgress {
     int32_t localCopyPercent;
 };
 
-typedef int32_t (*fn_sceBgftServiceIntInit)(BgftInitParams*);
-typedef int32_t (*fn_sceBgftServiceIntTerm)(void);
-typedef int32_t (*fn_sceBgftServiceIntDownloadRegisterTask)(BgftDownloadParam*, BgftTaskId*);
-typedef int32_t (*fn_sceBgftServiceIntDebugDownloadRegisterPkg)(BgftDownloadParam*, BgftTaskId*);
-typedef int32_t (*fn_sceBgftServiceIntDownloadRegisterTaskByStorageEx)(BgftDownloadParamEx*, BgftTaskId*);
-typedef int32_t (*fn_sceBgftTaskOp)(BgftTaskId);
-typedef int32_t (*fn_sceBgftDownloadGetProgress)(BgftTaskId, BgftTaskProgress*);
-typedef int32_t (*fn_sceBgftDownloadFindTaskByContentId)(const char*, int32_t, BgftTaskId*);
-typedef int32_t (*fn_sceBgftDownloadReregisterTaskPatch)(BgftTaskId, BgftTaskId*);
+extern "C" {
+int32_t sceBgftServiceIntInit(BgftInitParams* params);
+int32_t sceBgftServiceIntTerm(void);
+int32_t sceBgftServiceIntDownloadRegisterTask(BgftDownloadParam* params, BgftTaskId* taskId);
+int32_t sceBgftServiceIntDebugDownloadRegisterPkg(BgftDownloadParam* params, BgftTaskId* taskId);
+int32_t sceBgftServiceIntDownloadRegisterTaskByStorageEx(BgftDownloadParamEx* params, BgftTaskId* taskId);
+int32_t sceBgftServiceIntDownloadStartTask(BgftTaskId taskId);
+int32_t sceBgftServiceIntDownloadPauseTask(BgftTaskId taskId);
+int32_t sceBgftServiceIntDownloadResumeTask(BgftTaskId taskId);
+int32_t sceBgftServiceIntDownloadStopTask(BgftTaskId taskId);
+int32_t sceBgftServiceIntDownloadUnregisterTask(BgftTaskId taskId);
+int32_t sceBgftServiceDownloadGetProgress(BgftTaskId taskId, BgftTaskProgress* progress);
+int32_t sceBgftServiceDownloadFindTaskByContentId(const char* contentId, int32_t subType, BgftTaskId* taskId);
 
-typedef int32_t (*fn_sceAppInstUtilInitialize)(void);
-typedef int32_t (*fn_sceAppInstUtilTerminate)(void);
-typedef int32_t (*fn_sceAppInstUtilAppInstallPkg)(const char*, void*);
-typedef int32_t (*fn_sceAppInstUtilAppUnInstall)(const char*);
-typedef int32_t (*fn_sceAppInstUtilAppUnInstallPat)(const char*);
-typedef int32_t (*fn_sceAppInstUtilAppUnInstallAddcont)(const char*, const char*);
+int32_t sceAppInstUtilInitialize(void);
+int32_t sceAppInstUtilTerminate(void);
+int32_t sceAppInstUtilAppInstallPkg(const char* filePath, void* reserved);
+int32_t sceAppInstUtilAppUnInstall(const char* titleId);
+int32_t sceAppInstUtilAppUnInstallPat(const char* titleId);
+int32_t sceAppInstUtilAppUnInstallAddcont(const char* titleId, const char* addcontName);
+}
 #else
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -260,7 +265,6 @@ size_t probe_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 
 #if defined(__PS4__) || defined(__ORBIS__)
 bool g_net_ready = false;
-bool g_user_service_ready = false;
 bool g_installer_tried = false;
 bool g_bgft_ready = false;
 bool g_appinst_ready = false;
@@ -268,115 +272,39 @@ void* g_bgft_heap = nullptr;
 std::mutex g_init_mtx;
 constexpr size_t BGFT_HEAP_SIZE = 1 * 1024 * 1024;
 
-fn_sceBgftServiceIntInit p_bgft_init = nullptr;
-fn_sceBgftServiceIntTerm p_bgft_term = nullptr;
-fn_sceBgftServiceIntDownloadRegisterTask p_bgft_reg_url = nullptr;
-fn_sceBgftServiceIntDebugDownloadRegisterPkg p_bgft_reg_patch = nullptr;
-fn_sceBgftServiceIntDownloadRegisterTaskByStorageEx p_bgft_reg_storage = nullptr;
-fn_sceBgftTaskOp p_bgft_start = nullptr;
-fn_sceBgftTaskOp p_bgft_pause = nullptr;
-fn_sceBgftTaskOp p_bgft_resume = nullptr;
-fn_sceBgftTaskOp p_bgft_stop = nullptr;
-fn_sceBgftTaskOp p_bgft_unreg = nullptr;
-fn_sceBgftDownloadGetProgress p_bgft_progress = nullptr;
-fn_sceBgftDownloadFindTaskByContentId p_bgft_find = nullptr;
-fn_sceBgftDownloadReregisterTaskPatch p_bgft_rereg_patch = nullptr;
-
-fn_sceAppInstUtilInitialize p_appinst_init = nullptr;
-fn_sceAppInstUtilTerminate p_appinst_term = nullptr;
-fn_sceAppInstUtilAppInstallPkg p_appinst_install = nullptr;
-fn_sceAppInstUtilAppUnInstall p_appinst_uninst = nullptr;
-fn_sceAppInstUtilAppUnInstallPat p_appinst_uninst_pat = nullptr;
-fn_sceAppInstUtilAppUnInstallAddcont p_appinst_uninst_ac = nullptr;
-
 void ensure_installer_modules_loaded() {
     std::lock_guard<std::mutex> lk(g_init_mtx);
     if (g_installer_tried) return;
     g_installer_tried = true;
 
-    // Load all internal PS4 sysmodule dependencies required by BGFT & AppInstUtil
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSCORE);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    // Load internal sysmodules via official Orbis Sysmodule API (NEVER sceKernelLoadStartModule on /system/common/lib!)
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NP_COMMON);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
 
-    if (!g_user_service_ready) {
-        int32_t urc = sceUserServiceInitialize(nullptr);
-        if (urc == 0 || urc == static_cast<int32_t>(0x80960003)) { // 0x80960003 = already initialized
-            g_user_service_ready = true;
+    int32_t appinst_rc = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
+    if (appinst_rc == 0) {
+        int32_t arc = sceAppInstUtilInitialize();
+        if (arc == 0 || arc == static_cast<int32_t>(0x80A30001)) {
+            g_appinst_ready = true;
         }
     }
 
-    int appinst_mod = sceKernelLoadStartModule("/system/common/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (appinst_mod < 0) {
-        appinst_mod = sceKernelLoadStartModule("/system/priv/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
-    }
-    if (appinst_mod >= 0) {
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilInitialize", reinterpret_cast<void**>(&p_appinst_init));
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilTerminate", reinterpret_cast<void**>(&p_appinst_term));
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppInstallPkg", reinterpret_cast<void**>(&p_appinst_install));
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstall", reinterpret_cast<void**>(&p_appinst_uninst));
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallPat", reinterpret_cast<void**>(&p_appinst_uninst_pat));
-        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallAddcont", reinterpret_cast<void**>(&p_appinst_uninst_ac));
-        if (p_appinst_init && p_appinst_install) {
-            int32_t arc = p_appinst_init();
-            if (arc == 0 || arc == static_cast<int32_t>(0x80A30001)) {
-                g_appinst_ready = true;
-            }
-        }
-    }
-
-    int bgft_mod = sceKernelLoadStartModule("/system/common/lib/libSceBgft.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (bgft_mod < 0) {
-        bgft_mod = sceKernelLoadStartModule("/system/priv/lib/libSceBgft.sprx", 0, nullptr, 0, nullptr, nullptr);
-    }
-    if (bgft_mod >= 0) {
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntInit", reinterpret_cast<void**>(&p_bgft_init));
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntTerm", reinterpret_cast<void**>(&p_bgft_term));
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadRegisterTask", reinterpret_cast<void**>(&p_bgft_reg_url));
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDebugDownloadRegisterPkg", reinterpret_cast<void**>(&p_bgft_reg_patch));
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", reinterpret_cast<void**>(&p_bgft_reg_storage));
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadReregisterTaskPatch", reinterpret_cast<void**>(&p_bgft_rereg_patch));
-
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadStartTask", reinterpret_cast<void**>(&p_bgft_start));
-        if (!p_bgft_start) {
-            sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadStartTask", reinterpret_cast<void**>(&p_bgft_start));
-        }
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadPauseTask", reinterpret_cast<void**>(&p_bgft_pause));
-        if (!p_bgft_pause) {
-            sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadPauseTask", reinterpret_cast<void**>(&p_bgft_pause));
-        }
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadResumeTask", reinterpret_cast<void**>(&p_bgft_resume));
-        if (!p_bgft_resume) {
-            sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadResumeTask", reinterpret_cast<void**>(&p_bgft_resume));
-        }
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadStopTask", reinterpret_cast<void**>(&p_bgft_stop));
-        if (!p_bgft_stop) {
-            sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadStopTask", reinterpret_cast<void**>(&p_bgft_stop));
-        }
-        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadUnregisterTask", reinterpret_cast<void**>(&p_bgft_unreg));
-
-        sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadGetProgress", reinterpret_cast<void**>(&p_bgft_progress));
-        if (!p_bgft_progress) {
-            sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadGetProgress", reinterpret_cast<void**>(&p_bgft_progress));
-        }
-        sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadFindTaskByContentId", reinterpret_cast<void**>(&p_bgft_find));
-
-        if (p_bgft_init && p_bgft_start && p_bgft_progress) {
-            g_bgft_heap = std::malloc(BGFT_HEAP_SIZE);
-            if (g_bgft_heap) {
-                std::memset(g_bgft_heap, 0, BGFT_HEAP_SIZE);
-                BgftInitParams params{};
-                params.heap = g_bgft_heap;
-                params.heapSize = BGFT_HEAP_SIZE;
-                int32_t rc = p_bgft_init(&params);
-                if (rc == 0 || rc == static_cast<int32_t>(0x80990001)) {
-                    g_bgft_ready = true;
-                }
+    int32_t bgft_rc = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
+    if (bgft_rc == 0) {
+        g_bgft_heap = std::malloc(BGFT_HEAP_SIZE);
+        if (g_bgft_heap) {
+            std::memset(g_bgft_heap, 0, BGFT_HEAP_SIZE);
+            BgftInitParams params{};
+            params.heap = g_bgft_heap;
+            params.heapSize = BGFT_HEAP_SIZE;
+            int32_t rc = sceBgftServiceIntInit(&params);
+            if (rc == 0 || rc == static_cast<int32_t>(0x80990001)) {
+                g_bgft_ready = true;
+            } else {
+                std::free(g_bgft_heap);
+                g_bgft_heap = nullptr;
             }
         }
     }
@@ -605,15 +533,12 @@ void shutdown_sim_tasks() {
 
 bool init() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (!g_net_ready) {
-        g_net_ready = true;
-        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
-        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
-        sceNetInit();
-        sceNetCtlInit();
-    }
-    // Load UserService + AppInstUtil + BGFT on the main thread at startup (never on a tiny worker stack)
-    ensure_installer_modules_loaded();
+    if (g_net_ready) return true;
+    g_net_ready = true;
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
+    sceNetInit();
+    sceNetCtlInit();
     return true;
 #else
     return true;
@@ -622,16 +547,16 @@ bool init() {
 
 void shutdown() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (g_bgft_ready && p_bgft_term) {
-        p_bgft_term();
+    if (g_bgft_ready) {
+        sceBgftServiceIntTerm();
         g_bgft_ready = false;
     }
     if (g_bgft_heap) {
         std::free(g_bgft_heap);
         g_bgft_heap = nullptr;
     }
-    if (g_appinst_ready && p_appinst_term) {
-        p_appinst_term();
+    if (g_appinst_ready) {
+        sceAppInstUtilTerminate();
         g_appinst_ready = false;
     }
     if (g_net_ready) {
@@ -889,7 +814,7 @@ StreamInstallResult register_and_start_stream(
     init();
     ensure_installer_modules_loaded();
 
-    if (!g_bgft_ready || !p_bgft_reg_url || !p_bgft_start) {
+    if (!g_bgft_ready) {
         res.ok = false;
         res.error_code = -2;
         res.message = "PS4 BGFT service unavailable (enable GoldHEN/HEN)";
@@ -919,18 +844,18 @@ StreamInstallResult register_and_start_stream(
         params.packageSize = meta.effective_size();
 
         out_id = -1;
-        if (meta.is_patch && p_bgft_reg_patch) {
-            return p_bgft_reg_patch(&params, &out_id);
+        if (meta.is_patch) {
+            return sceBgftServiceIntDebugDownloadRegisterPkg(&params, &out_id);
         }
-        return p_bgft_reg_url(&params, &out_id);
+        return sceBgftServiceIntDownloadRegisterTask(&params, &out_id);
     };
 
     // Clear any stale/duplicate BGFT task for the same Content ID before registering
-    if (p_bgft_find) {
+    {
         BgftTaskId old_tid = -1;
-        if (p_bgft_find(meta.content_id.c_str(), content_type_to_subtype(meta.content_type), &old_tid) == 0 && old_tid >= 0) {
-            if (p_bgft_stop) p_bgft_stop(old_tid);
-            if (p_bgft_unreg) p_bgft_unreg(old_tid);
+        if (sceBgftServiceDownloadFindTaskByContentId(meta.content_id.c_str(), content_type_to_subtype(meta.content_type), &old_tid) == 0 && old_tid >= 0) {
+            sceBgftServiceIntDownloadStopTask(old_tid);
+            sceBgftServiceIntDownloadUnregisterTask(old_tid);
         }
     }
 
@@ -941,17 +866,17 @@ StreamInstallResult register_and_start_stream(
     if (rc == BGFT_ERR_ALREADY_INSTALLED) {
         // Seamlessly remove ONLY the conflicting old patch/DLC/app binary (save data is NEVER touched)
         // so installing a newer version or update never requires manually deleting the old one!
-        if (meta.is_patch && g_appinst_ready && p_appinst_uninst_pat && !meta.title_id.empty()) {
-            p_appinst_uninst_pat(meta.title_id.c_str());
+        if (meta.is_patch && g_appinst_ready && !meta.title_id.empty()) {
+            sceAppInstUtilAppUnInstallPat(meta.title_id.c_str());
             rc = try_register(base_opts, task_id);
-        } else if (meta.content_type == 0x1B && g_appinst_ready && p_appinst_uninst_ac &&
+        } else if (meta.content_type == 0x1B && g_appinst_ready &&
                    meta.content_id.size() >= 36 && !meta.title_id.empty()) {
             std::string label = meta.content_id.substr(20, 16);
-            p_appinst_uninst_ac(meta.title_id.c_str(), label.c_str());
+            sceAppInstUtilAppUnInstallAddcont(meta.title_id.c_str(), label.c_str());
             rc = try_register(base_opts, task_id);
-        } else if (!meta.is_patch && g_appinst_ready && p_appinst_uninst &&
+        } else if (!meta.is_patch && g_appinst_ready &&
                    !meta.title_id.empty() && meta.title_id != "PKGS00001") {
-            p_appinst_uninst(meta.title_id.c_str());
+            sceAppInstUtilAppUnInstall(meta.title_id.c_str());
             rc = try_register(base_opts, task_id);
         }
 
@@ -973,9 +898,9 @@ StreamInstallResult register_and_start_stream(
         return res;
     }
 
-    rc = p_bgft_start(task_id);
+    rc = sceBgftServiceIntDownloadStartTask(task_id);
     if (rc != 0) {
-        if (p_bgft_unreg) p_bgft_unreg(task_id);
+        sceBgftServiceIntDownloadUnregisterTask(task_id);
         char buf[64];
         std::snprintf(buf, sizeof(buf), "BGFT start error: 0x%08X", static_cast<uint32_t>(rc));
         res.ok = false;
@@ -1017,9 +942,9 @@ StreamProgress get_stream_progress(int32_t task_id) {
     if (task_id < 0) return sp;
 
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (!g_bgft_ready || !p_bgft_progress) return sp;
+    if (!g_bgft_ready) return sp;
     BgftTaskProgress prog{};
-    int32_t rc = p_bgft_progress(task_id, &prog);
+    int32_t rc = sceBgftServiceDownloadGetProgress(task_id, &prog);
     if (rc != 0) {
         sp.found = false;
         return sp;
@@ -1057,8 +982,8 @@ StreamProgress get_stream_progress(int32_t task_id) {
 bool pause_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (!g_bgft_ready || !p_bgft_pause) return false;
-    return p_bgft_pause(task_id) == 0;
+    if (!g_bgft_ready) return false;
+    return sceBgftServiceIntDownloadPauseTask(task_id) == 0;
 #else
     std::lock_guard<std::mutex> lk(g_sim_mtx);
     auto it = g_sim_tasks.find(task_id);
@@ -1071,8 +996,8 @@ bool pause_stream(int32_t task_id) {
 bool resume_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (!g_bgft_ready || !p_bgft_resume) return false;
-    return p_bgft_resume(task_id) == 0;
+    if (!g_bgft_ready) return false;
+    return sceBgftServiceIntDownloadResumeTask(task_id) == 0;
 #else
     std::lock_guard<std::mutex> lk(g_sim_mtx);
     auto it = g_sim_tasks.find(task_id);
@@ -1086,9 +1011,8 @@ bool cancel_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
     if (!g_bgft_ready) return false;
-    bool ok = false;
-    if (p_bgft_stop) ok = (p_bgft_stop(task_id) == 0) || ok;
-    if (p_bgft_unreg) ok = (p_bgft_unreg(task_id) == 0) || ok;
+    bool ok = (sceBgftServiceIntDownloadStopTask(task_id) == 0);
+    ok = (sceBgftServiceIntDownloadUnregisterTask(task_id) == 0) || ok;
     return ok;
 #else
     std::shared_ptr<SimBgftTask> task;
@@ -1112,9 +1036,9 @@ int32_t find_active_stream_task(const std::string& content_id, uint32_t content_
 #if defined(__PS4__) || defined(__ORBIS__)
     init();
     ensure_installer_modules_loaded();
-    if (!g_bgft_ready || !p_bgft_find) return -1;
+    if (!g_bgft_ready) return -1;
     BgftTaskId tid = -1;
-    int32_t rc = p_bgft_find(content_id.c_str(), content_type_to_subtype(content_type), &tid);
+    int32_t rc = sceBgftServiceDownloadFindTaskByContentId(content_id.c_str(), content_type_to_subtype(content_type), &tid);
     return (rc == 0 && tid >= 0) ? tid : -1;
 #else
     std::lock_guard<std::mutex> lk(g_sim_mtx);
@@ -1156,7 +1080,7 @@ InstallResult install_local_pkg(
     std::string title = display_title.empty() ? meta.title_id : display_title;
 
     // Prefer native BGFT local storage registration (supports progress & XMB integration)
-    if (g_bgft_ready && p_bgft_reg_storage && p_bgft_start && p_bgft_progress) {
+    if (g_bgft_ready) {
         BgftDownloadParamEx param_ex{};
         param_ex.params.userId = user_id;
         param_ex.params.entitlementType = 5;
@@ -1174,14 +1098,14 @@ InstallResult install_local_pkg(
         param_ex.slot = 0;
 
         BgftTaskId task_id = -1;
-        int32_t rc = p_bgft_reg_storage(&param_ex, &task_id);
+        int32_t rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
         if (rc == 0 && task_id >= 0) {
-            rc = p_bgft_start(task_id);
+            rc = sceBgftServiceIntDownloadStartTask(task_id);
             if (rc == 0) {
                 notify_system("Installing: " + title);
                 for (int ticks = 0; ticks < 3600; ++ticks) {
                     BgftTaskProgress prog{};
-                    int32_t prc = p_bgft_progress(task_id, &prog);
+                    int32_t prc = sceBgftServiceDownloadGetProgress(task_id, &prog);
                     if (prc != 0) {
                         if (progress_cb) progress_cb(100);
                         break;
@@ -1219,9 +1143,9 @@ InstallResult install_local_pkg(
     }
 
     // Fallback: Direct AppInstUtil local PKG install
-    if (g_appinst_ready && p_appinst_install) {
+    if (g_appinst_ready) {
         if (progress_cb) progress_cb(35);
-        int32_t rc = p_appinst_install(pkg_path.c_str(), nullptr);
+        int32_t rc = sceAppInstUtilAppInstallPkg(pkg_path.c_str(), nullptr);
         if (rc == 0) {
             if (progress_cb) progress_cb(100);
             res.ok = true;
