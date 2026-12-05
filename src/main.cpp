@@ -43,12 +43,13 @@ int main(int argc, char* argv[]) {
 #endif
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    pkg_installer::init();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+
+    pkg_installer::init();
 
     if (TTF_Init() != 0) {
         std::fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());
@@ -85,12 +86,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+#if defined(__PS4__) || defined(__ORBIS__)
+    SDL_Surface* win_surface = SDL_GetWindowSurface(window);
+    SDL_Renderer* renderer = win_surface ? SDL_CreateSoftwareRenderer(win_surface) : nullptr;
+#else
     SDL_Renderer* renderer = SDL_CreateRenderer(
         window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
     );
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     }
+#endif
     if (!renderer) {
         std::fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(window);
@@ -195,6 +201,9 @@ int main(int argc, char* argv[]) {
 
         ui.render(now_ms);
         SDL_RenderPresent(renderer);
+#if defined(__PS4__) || defined(__ORBIS__)
+        SDL_UpdateWindowSurface(window);
+#endif
         SDL_Delay(16);
     }
 
