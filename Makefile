@@ -75,10 +75,9 @@ PS4_LIBS := \
 	-lSDL2_ttf -lfreetype -lbz2 -lpng16 -lz \
 	-lSDL2 -lsamplerate \
 	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz \
-	-lSceUserService -lSceVideoOut -lSceAudioOut -lScePad \
+	-lSceUserService -lSceAudioOut -lScePad \
 	-lSceSysmodule -lSceSystemService -lSceSysUtil \
-	-lSceNet -lSceNetCtl -lSceBgft -lSceAppInstUtil \
-	-lScePigletv2VSH -lSceFreeType \
+	-lSceNet -lSceNetCtl -lScePigletv2VSH \
 	-lm -lpthread -lc++ -lc++abi -lc -lclang_rt.builtins-x86_64 -lkernel -lSceLibcInternal
 
 PS4_LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \

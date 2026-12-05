@@ -10,8 +10,7 @@
 #include <chrono>
 
 #if defined(__PS4__) || defined(__ORBIS__)
-#include <orbis/AppInstUtil.h>
-#include <orbis/Bgft.h>
+#include <orbis/_types/bgft.h>
 #include <orbis/Net.h>
 #include <orbis/NetCtl.h>
 #include <orbis/Sysmodule.h>
@@ -19,6 +18,17 @@
 #include <orbis/libkernel.h>
 
 extern "C" int32_t sceSysUtilSendSystemNotificationWithText(int32_t messageType, const char* message);
+
+typedef int32_t OrbisBgftTaskId;
+typedef int32_t (*fn_sceBgftServiceIntInit)(OrbisBgftInitParams*);
+typedef int32_t (*fn_sceBgftServiceIntTerm)(void);
+typedef int32_t (*fn_sceBgftServiceIntDownloadRegisterTaskByStorageEx)(OrbisBgftDownloadParamEx*, OrbisBgftTaskId*);
+typedef int32_t (*fn_sceBgftServiceDownloadStartTask)(OrbisBgftTaskId);
+typedef int32_t (*fn_sceBgftServiceDownloadGetProgress)(OrbisBgftTaskId, OrbisBgftTaskProgress*);
+
+typedef int32_t (*fn_sceAppInstUtilInitialize)(void);
+typedef int32_t (*fn_sceAppInstUtilTerminate)(void);
+typedef int32_t (*fn_sceAppInstUtilAppInstallPkg)(const char*, void*);
 #else
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -41,44 +51,81 @@ uint64_t read_be64(const uint8_t* p) {
 }
 
 #if defined(__PS4__) || defined(__ORBIS__)
-bool g_initialized = false;
+bool g_net_ready = false;
+bool g_installer_tried = false;
 bool g_bgft_ready = false;
 bool g_appinst_ready = false;
 void* g_bgft_heap = nullptr;
 constexpr size_t BGFT_HEAP_SIZE = 1 * 1024 * 1024;
+
+fn_sceBgftServiceIntInit p_bgft_init = nullptr;
+fn_sceBgftServiceIntTerm p_bgft_term = nullptr;
+fn_sceBgftServiceIntDownloadRegisterTaskByStorageEx p_bgft_reg_storage = nullptr;
+fn_sceBgftServiceDownloadStartTask p_bgft_start = nullptr;
+fn_sceBgftServiceDownloadGetProgress p_bgft_progress = nullptr;
+
+fn_sceAppInstUtilInitialize p_appinst_init = nullptr;
+fn_sceAppInstUtilTerminate p_appinst_term = nullptr;
+fn_sceAppInstUtilAppInstallPkg p_appinst_install = nullptr;
+
+void ensure_installer_modules_loaded() {
+    if (g_installer_tried) return;
+    g_installer_tried = true;
+
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
+
+    int appinst_mod = sceKernelLoadStartModule("/system/common/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (appinst_mod < 0) {
+        appinst_mod = sceKernelLoadStartModule("/system/priv/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
+    }
+    if (appinst_mod >= 0) {
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilInitialize", reinterpret_cast<void**>(&p_appinst_init));
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilTerminate", reinterpret_cast<void**>(&p_appinst_term));
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppInstallPkg", reinterpret_cast<void**>(&p_appinst_install));
+        if (p_appinst_init && p_appinst_install && p_appinst_init() == 0) {
+            g_appinst_ready = true;
+        }
+    }
+
+    int bgft_mod = sceKernelLoadStartModule("/system/common/lib/libSceBgft.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (bgft_mod < 0) {
+        bgft_mod = sceKernelLoadStartModule("/system/priv/lib/libSceBgft.sprx", 0, nullptr, 0, nullptr, nullptr);
+    }
+    if (bgft_mod >= 0) {
+        sceKernelDlsym(bgft_mod, "sceBgftServiceIntInit", reinterpret_cast<void**>(&p_bgft_init));
+        sceKernelDlsym(bgft_mod, "sceBgftServiceIntTerm", reinterpret_cast<void**>(&p_bgft_term));
+        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", reinterpret_cast<void**>(&p_bgft_reg_storage));
+        sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadStartTask", reinterpret_cast<void**>(&p_bgft_start));
+        sceKernelDlsym(bgft_mod, "sceBgftServiceDownloadGetProgress", reinterpret_cast<void**>(&p_bgft_progress));
+
+        if (p_bgft_init && p_bgft_reg_storage && p_bgft_start && p_bgft_progress) {
+            g_bgft_heap = std::malloc(BGFT_HEAP_SIZE);
+            if (g_bgft_heap) {
+                OrbisBgftInitParams params{};
+                params.heap = g_bgft_heap;
+                params.heapSize = BGFT_HEAP_SIZE;
+                int32_t rc = p_bgft_init(&params);
+                if (rc == 0 || rc == static_cast<int32_t>(0x80990001)) {
+                    g_bgft_ready = true;
+                }
+            }
+        }
+    }
+}
 #endif
 
 } // namespace
 
 bool init() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (g_initialized) return true;
-    g_initialized = true;
-
+    if (g_net_ready) return true;
+    g_net_ready = true;
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
-
     sceNetInit();
     sceNetCtlInit();
-
-    if (sceAppInstUtilInitialize() == 0) {
-        g_appinst_ready = true;
-    }
-
-    g_bgft_heap = std::malloc(BGFT_HEAP_SIZE);
-    if (g_bgft_heap) {
-        OrbisBgftInitParams params{};
-        params.heap = g_bgft_heap;
-        params.heapSize = BGFT_HEAP_SIZE;
-        int32_t rc = sceBgftServiceIntInit(&params);
-        if (rc == 0 || rc == static_cast<int32_t>(0x80990001)) { // already initialized
-            g_bgft_ready = true;
-        }
-    }
-    return g_bgft_ready || g_appinst_ready;
+    return true;
 #else
     return true;
 #endif
@@ -86,21 +133,22 @@ bool init() {
 
 void shutdown() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (!g_initialized) return;
-    if (g_bgft_ready) {
-        sceBgftServiceIntTerm();
+    if (g_bgft_ready && p_bgft_term) {
+        p_bgft_term();
         g_bgft_ready = false;
     }
     if (g_bgft_heap) {
         std::free(g_bgft_heap);
         g_bgft_heap = nullptr;
     }
-    if (g_appinst_ready) {
-        sceAppInstUtilTerminate();
+    if (g_appinst_ready && p_appinst_term) {
+        p_appinst_term();
         g_appinst_ready = false;
     }
-    sceNetCtlTerm();
-    g_initialized = false;
+    if (g_net_ready) {
+        sceNetCtlTerm();
+        g_net_ready = false;
+    }
 #endif
 }
 
@@ -188,6 +236,7 @@ InstallResult install_local_pkg(
 
 #if defined(__PS4__) || defined(__ORBIS__)
     init();
+    ensure_installer_modules_loaded();
 
     int32_t user_id = 0;
     if (sceUserServiceGetForegroundUser(&user_id) != 0) {
@@ -201,7 +250,7 @@ InstallResult install_local_pkg(
     }
 
     // Prefer native BGFT local storage registration (supports progress & XMB integration)
-    if (g_bgft_ready) {
+    if (g_bgft_ready && p_bgft_reg_storage && p_bgft_start && p_bgft_progress) {
         OrbisBgftDownloadParamEx param_ex{};
         param_ex.params.userId = user_id;
         param_ex.params.entitlementType = 5;
@@ -223,15 +272,15 @@ InstallResult install_local_pkg(
         param_ex.slot = 0;
 
         OrbisBgftTaskId task_id = -1;
-        int32_t rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
+        int32_t rc = p_bgft_reg_storage(&param_ex, &task_id);
         if (rc == 0 && task_id >= 0) {
-            rc = sceBgftServiceDownloadStartTask(task_id);
+            rc = p_bgft_start(task_id);
             if (rc == 0) {
                 notify_system("Installing: " + title);
                 // Poll BGFT progress until complete or error (max ~30 min for huge PKGs)
                 for (int ticks = 0; ticks < 3600; ++ticks) {
                     OrbisBgftTaskProgress prog{};
-                    int32_t prc = sceBgftServiceDownloadGetProgress(task_id, &prog);
+                    int32_t prc = p_bgft_progress(task_id, &prog);
                     if (prc != 0) {
                         // Task completed and left active queue
                         if (progress_cb) progress_cb(100);
@@ -270,9 +319,9 @@ InstallResult install_local_pkg(
     }
 
     // Fallback: Direct AppInstUtil local PKG install
-    if (g_appinst_ready) {
+    if (g_appinst_ready && p_appinst_install) {
         if (progress_cb) progress_cb(35);
-        int32_t rc = sceAppInstUtilAppInstallPkg(pkg_path.c_str(), nullptr);
+        int32_t rc = p_appinst_install(pkg_path.c_str(), nullptr);
         if (rc == 0) {
             if (progress_cb) progress_cb(100);
             res.ok = true;
