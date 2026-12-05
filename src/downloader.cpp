@@ -55,6 +55,12 @@ int64_t now_epoch() {
     ).count();
 }
 
+int64_t now_steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
 struct CurlWriteContext {
     DownloadManager* mgr = nullptr;
     std::mutex* mtx = nullptr;
@@ -103,7 +109,6 @@ size_t header_callback(char* buffer, size_t size, size_t nitems, void* userdata)
             ctx->supports_range = true;
         }
     } else if (lower.rfind("content-range:", 0) == 0) {
-        // Format: Content-Range: bytes start-end/total
         auto slash = lower.find('/');
         if (slash != std::string::npos) {
             std::string tot_str = lower.substr(slash + 1);
@@ -144,7 +149,6 @@ size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
             return 0;
         }
 
-        // Determine total expected file size
         curl_off_t dl_cl = -1;
         curl_easy_getinfo(ctx->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &dl_cl);
 
@@ -155,7 +159,6 @@ size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
                 ctx->content_total = ctx->resume_offset + static_cast<uint64_t>(dl_cl);
             }
         } else {
-            // Fresh download OR server ignored Range and returned 200 OK
             ctx->fp = std::fopen(ctx->part_path.c_str(), "wb");
             ctx->written_total = 0;
             if (ctx->resume_offset > 0 && ctx->http_code == 200) {
@@ -195,7 +198,6 @@ size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
         ctx->last_tick = now;
     }
 
-    // Periodically flush file and persist queue state to survive sudden PS4 power-off
     auto persist_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - ctx->last_persist).count();
     if (ctx->bytes_since_flush >= (4 * 1024 * 1024) || persist_ms >= 3500) {
         std::fflush(ctx->fp);
@@ -243,6 +245,7 @@ DownloadManager::~DownloadManager() {
 
 void DownloadManager::start() {
     stop_flag_.store(false);
+    stream_proxy_.start(cfg_.stream_proxy_port);
     load_queue();
     if (!worker_.joinable()) {
         worker_ = std::thread(&DownloadManager::worker_loop, this);
@@ -255,6 +258,7 @@ void DownloadManager::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    stream_proxy_.stop();
     std::lock_guard<std::mutex> lk(mtx_);
     save_queue_locked();
 }
@@ -284,31 +288,62 @@ std::string DownloadManager::enqueue(
     uint64_t expected_size,
     const std::map<std::string, std::string>& headers
 ) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    config::ensure_dir(cfg_.download_dir);
+    int32_t bgft_to_resume = -1;
+    std::string existing_id;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
 
-    // If identical URL already exists and is paused/errored, resume it instead of duplicating
-    for (auto& existing : tasks_) {
-        if (existing.url == url && existing.state != TaskState::Installed) {
-            if (existing.state == TaskState::Paused || existing.state == TaskState::Error) {
-                existing.state = TaskState::Queued;
-                existing.error_message.clear();
-                existing.retry_count = 0;
-                save_queue_locked();
-                cv_.notify_all();
-                push_toast(cfg_.is_arabic() ? ("استئناف: " + existing.title) : ("Resuming: " + existing.title));
+        // If identical URL already exists and is paused/errored, resume it instead of duplicating
+        for (auto& existing : tasks_) {
+            if (existing.url == url && existing.state != TaskState::Installed) {
+                if (existing.state == TaskState::Paused || existing.state == TaskState::Error) {
+                    if (existing.stream_mode && existing.bgft_task_id >= 0 && existing.state == TaskState::Paused) {
+                        bgft_to_resume = existing.bgft_task_id;
+                        existing.state = TaskState::Downloading;
+                        existing.last_polled_ms = now_steady_ms();
+                    } else {
+                        existing.state = TaskState::Queued;
+                    }
+                    existing.error_message.clear();
+                    existing.retry_count = 0;
+                    save_queue_locked();
+                    cv_.notify_all();
+                    push_toast(cfg_.is_arabic() ? ("استئناف: " + existing.title) : ("Resuming: " + existing.title));
+                }
+                existing_id = existing.id;
+                break;
             }
-            return existing.id;
         }
     }
 
+    if (!existing_id.empty()) {
+        if (bgft_to_resume >= 0 && !pkg_installer::resume_stream(bgft_to_resume)) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto& t : tasks_) {
+                if (t.id == existing_id) {
+                    t.bgft_task_id = -1;
+                    t.state = TaskState::Queued;
+                    save_queue_locked();
+                    cv_.notify_all();
+                    break;
+                }
+            }
+        }
+        return existing_id;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
     DownloadTask task;
     task.id = make_safe_id(title_id.empty() ? title : title_id);
     task.title = title.empty() ? "PS4 Package" : title;
     task.title_id = title_id;
     task.url = url;
-    task.part_path = cfg_.download_dir + "/" + task.id + ".pkg.part";
-    task.final_path = cfg_.download_dir + "/" + task.id + ".pkg";
+    task.stream_mode = cfg_.stream_install;
+    if (!task.stream_mode) {
+        config::ensure_dir(cfg_.download_dir);
+        task.part_path = cfg_.download_dir + "/" + task.id + ".pkg.part";
+        task.final_path = cfg_.download_dir + "/" + task.id + ".pkg";
+    }
     task.custom_headers = headers;
     task.state = TaskState::Queued;
     task.total_bytes = expected_size;
@@ -317,107 +352,188 @@ std::string DownloadManager::enqueue(
 
     tasks_.insert(tasks_.begin(), task);
     save_queue_locked();
-    push_toast(cfg_.is_arabic() ? ("تمت الإضافة للتحميل: " + task.title) : ("Queued: " + task.title));
+    if (task.stream_mode) {
+        push_toast(cfg_.is_arabic()
+            ? ("بدء التحميل والتثبيت المباشر: " + task.title)
+            : ("Starting Stream-Install: " + task.title));
+    } else {
+        push_toast(cfg_.is_arabic() ? ("تمت الإضافة للتحميل: " + task.title) : ("Queued: " + task.title));
+    }
     cv_.notify_all();
     return task.id;
 }
 
 void DownloadManager::toggle_pause_resume(const std::string& task_id) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    for (auto& t : tasks_) {
-        if (t.id != task_id) continue;
-        if (t.state == TaskState::Downloading) {
-            pause_current_id_ = task_id;
-            t.state = TaskState::Paused;
-            t.speed_bps = 0.0;
-        } else if (t.state == TaskState::Queued) {
-            t.state = TaskState::Paused;
-        } else if (t.state == TaskState::Paused || t.state == TaskState::Error) {
-            if (pause_current_id_ == task_id) pause_current_id_.clear();
-            t.state = TaskState::Queued;
-            t.error_message.clear();
-            t.retry_count = 0;
-            cv_.notify_all();
-        } else if (t.state == TaskState::Downloaded) {
-            t.state = TaskState::Installing;
-            t.install_percent = 0;
-            cv_.notify_all();
+    TaskState cur_state = TaskState::Queued;
+    bool is_stream = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& t : tasks_) {
+            if (t.id == task_id) {
+                cur_state = t.state;
+                is_stream = t.stream_mode;
+                break;
+            }
         }
-        save_queue_locked();
-        break;
+    }
+
+    if (cur_state == TaskState::Downloading || cur_state == TaskState::Queued) {
+        pause_task(task_id);
+    } else if (cur_state == TaskState::Paused || cur_state == TaskState::Error) {
+        resume_task(task_id);
+    } else if (!is_stream && cur_state == TaskState::Downloaded) {
+        install_task(task_id);
     }
 }
 
 void DownloadManager::pause_task(const std::string& task_id) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    for (auto& t : tasks_) {
-        if (t.id != task_id) continue;
-        if (t.state == TaskState::Downloading) {
-            pause_current_id_ = task_id;
-            t.state = TaskState::Paused;
-            t.speed_bps = 0.0;
-            save_queue_locked();
-        } else if (t.state == TaskState::Queued) {
-            t.state = TaskState::Paused;
-            save_queue_locked();
+    int32_t bgft_to_pause = -1;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& t : tasks_) {
+            if (t.id != task_id) continue;
+            if (t.state == TaskState::Downloading) {
+                if (t.stream_mode) {
+                    bgft_to_pause = t.bgft_task_id;
+                } else {
+                    pause_current_id_ = task_id;
+                }
+                t.state = TaskState::Paused;
+                t.speed_bps = 0.0;
+                save_queue_locked();
+            } else if (t.state == TaskState::Queued) {
+                t.state = TaskState::Paused;
+                save_queue_locked();
+            }
+            break;
         }
-        break;
+    }
+    if (bgft_to_pause >= 0) {
+        pkg_installer::pause_stream(bgft_to_pause);
     }
 }
 
 void DownloadManager::resume_task(const std::string& task_id) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    for (auto& t : tasks_) {
-        if (t.id != task_id) continue;
-        if (t.state == TaskState::Paused || t.state == TaskState::Error) {
-            if (pause_current_id_ == task_id) pause_current_id_.clear();
-            t.state = TaskState::Queued;
-            t.error_message.clear();
-            t.retry_count = 0;
-            save_queue_locked();
-            cv_.notify_all();
+    int32_t bgft_to_resume = -1;
+    bool need_requeue_if_resume_fails = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& t : tasks_) {
+            if (t.id != task_id) continue;
+            if (t.state == TaskState::Paused || t.state == TaskState::Error) {
+                if (pause_current_id_ == task_id) pause_current_id_.clear();
+                t.error_message.clear();
+                t.retry_count = 0;
+
+                if (t.stream_mode && t.bgft_task_id >= 0 && t.state == TaskState::Paused) {
+                    // Ensure stream entry is present in StreamProxy before resuming BGFT!
+                    if (!stream_proxy_.has_stream(t.id) && t.total_bytes > 0) {
+                        bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
+                        stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                    }
+                    bgft_to_resume = t.bgft_task_id;
+                    need_requeue_if_resume_fails = true;
+                    t.state = TaskState::Downloading;
+                    t.last_polled_ms = now_steady_ms();
+                    t.last_polled_bytes = t.downloaded_bytes;
+                } else {
+                    t.bgft_task_id = -1;
+                    t.bgft_seen_active = false;
+                    t.state = TaskState::Queued;
+                }
+                save_queue_locked();
+                cv_.notify_all();
+            }
+            break;
         }
-        break;
+    }
+
+    if (bgft_to_resume >= 0) {
+        if (!pkg_installer::resume_stream(bgft_to_resume) && need_requeue_if_resume_fails) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto& t : tasks_) {
+                if (t.id == task_id) {
+                    t.bgft_task_id = -1;
+                    t.bgft_seen_active = false;
+                    t.state = TaskState::Queued;
+                    save_queue_locked();
+                    cv_.notify_all();
+                    break;
+                }
+            }
+        }
     }
 }
 
 void DownloadManager::pause_all() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    for (auto& t : tasks_) {
-        if (t.state == TaskState::Downloading) {
-            pause_current_id_ = t.id;
-            t.state = TaskState::Paused;
-            t.speed_bps = 0.0;
-        } else if (t.state == TaskState::Queued) {
-            t.state = TaskState::Paused;
+    std::vector<int32_t> bgft_ids;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& t : tasks_) {
+            if (t.state == TaskState::Downloading) {
+                if (t.stream_mode && t.bgft_task_id >= 0) {
+                    bgft_ids.push_back(t.bgft_task_id);
+                } else {
+                    pause_current_id_ = t.id;
+                }
+                t.state = TaskState::Paused;
+                t.speed_bps = 0.0;
+            } else if (t.state == TaskState::Queued) {
+                t.state = TaskState::Paused;
+            }
         }
+        save_queue_locked();
     }
-    save_queue_locked();
+    for (int32_t id : bgft_ids) {
+        pkg_installer::pause_stream(id);
+    }
 }
 
 void DownloadManager::resume_all() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    pause_current_id_.clear();
-    for (auto& t : tasks_) {
-        if (t.state == TaskState::Paused || t.state == TaskState::Error) {
-            t.state = TaskState::Queued;
-            t.error_message.clear();
-            t.retry_count = 0;
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        pause_current_id_.clear();
+        for (const auto& t : tasks_) {
+            if (t.state == TaskState::Paused || t.state == TaskState::Error) {
+                ids.push_back(t.id);
+            }
         }
     }
-    save_queue_locked();
-    cv_.notify_all();
+    for (const auto& id : ids) {
+        resume_task(id);
+    }
 }
 
 void DownloadManager::retry_task(const std::string& task_id) {
-    resume_task(task_id);
+    int32_t bgft_to_cancel = -1;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& t : tasks_) {
+            if (t.id != task_id) continue;
+            if (t.stream_mode && t.bgft_task_id >= 0) {
+                bgft_to_cancel = t.bgft_task_id;
+                t.bgft_task_id = -1;
+                t.bgft_seen_active = false;
+            }
+            t.error_message.clear();
+            t.retry_count = 0;
+            t.state = TaskState::Queued;
+            save_queue_locked();
+            cv_.notify_all();
+            break;
+        }
+    }
+    if (bgft_to_cancel >= 0) {
+        pkg_installer::cancel_stream(bgft_to_cancel);
+    }
 }
 
 void DownloadManager::install_task(const std::string& task_id) {
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto& t : tasks_) {
         if (t.id != task_id) continue;
-        if (file_exists(t.final_path)) {
+        if (!t.stream_mode && file_exists(t.final_path)) {
             t.state = TaskState::Installing;
             t.install_percent = 0;
             t.error_message.clear();
@@ -431,11 +547,14 @@ void DownloadManager::install_task(const std::string& task_id) {
 void DownloadManager::remove_task(const std::string& task_id, bool delete_files) {
     std::string part_to_del;
     std::string final_to_del;
+    int32_t bgft_to_cancel = -1;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
             if (it->id == task_id) {
-                if (it->state == TaskState::Downloading) {
+                if (it->stream_mode) {
+                    bgft_to_cancel = it->bgft_task_id;
+                } else if (it->state == TaskState::Downloading) {
                     cancel_current_id_ = task_id;
                 }
                 part_to_del = it->part_path;
@@ -445,6 +564,11 @@ void DownloadManager::remove_task(const std::string& task_id, bool delete_files)
                 break;
             }
         }
+    }
+
+    stream_proxy_.unregister_stream(task_id);
+    if (bgft_to_cancel >= 0) {
+        pkg_installer::cancel_stream(bgft_to_cancel);
     }
     if (delete_files) {
         if (!part_to_del.empty()) std::remove(part_to_del.c_str());
@@ -496,11 +620,16 @@ void DownloadManager::save_queue_locked() {
         item["id"] = t.id;
         item["title"] = t.title;
         item["title_id"] = t.title_id;
+        item["content_id"] = t.content_id;
         item["url"] = t.url;
         item["part_path"] = t.part_path;
         item["final_path"] = t.final_path;
+        item["digest_hex"] = t.digest_hex;
         item["custom_headers"] = t.custom_headers;
         item["state"] = task_state_to_string(t.state);
+        item["stream_mode"] = t.stream_mode;
+        item["via_proxy"] = t.via_proxy;
+        item["content_type"] = t.content_type;
         item["downloaded_bytes"] = t.downloaded_bytes;
         item["total_bytes"] = t.total_bytes;
         item["install_percent"] = t.install_percent;
@@ -510,7 +639,7 @@ void DownloadManager::save_queue_locked() {
         arr.push_back(std::move(item));
     }
     json root;
-    root["version"] = 1;
+    root["version"] = 2;
     root["tasks"] = std::move(arr);
     config::atomic_write_file(cfg_.data_dir + "/queue.json", root.dump(2));
 }
@@ -533,10 +662,15 @@ void DownloadManager::load_queue() {
             t.id = item.value("id", "");
             t.title = item.value("title", "PS4 Package");
             t.title_id = item.value("title_id", "");
+            t.content_id = item.value("content_id", "");
             t.url = item.value("url", "");
             t.part_path = item.value("part_path", "");
             t.final_path = item.value("final_path", "");
+            t.digest_hex = item.value("digest_hex", "");
             t.state = task_state_from_string(item.value("state", "paused"));
+            t.stream_mode = item.value("stream_mode", t.part_path.empty());
+            t.via_proxy = item.value("via_proxy", false);
+            t.content_type = item.value("content_type", 0x1AU);
             t.downloaded_bytes = item.value("downloaded_bytes", 0ULL);
             t.total_bytes = item.value("total_bytes", 0ULL);
             t.install_percent = item.value("install_percent", 0);
@@ -551,9 +685,38 @@ void DownloadManager::load_queue() {
             }
             if (t.id.empty() || t.url.empty()) continue;
 
-            // Reconcile disk reality after PS4 reboot / power-off!
             if (t.state == TaskState::Installed) {
                 t.install_percent = 100;
+            } else if (t.stream_mode) {
+                // Re-register deterministic stream route on StreamProxy so PS4 BGFT can resume seamlessly!
+                if (t.total_bytes > 0) {
+                    bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
+                    stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                }
+
+                // Try re-attaching to an existing native BGFT task across app restarts/reboots
+                int32_t existing_bgft = pkg_installer::find_active_stream_task(t.content_id, t.content_type);
+                if (existing_bgft >= 0) {
+                    t.bgft_task_id = existing_bgft;
+                    t.bgft_seen_active = true;
+                    t.last_polled_ms = now_steady_ms();
+                    if (t.state == TaskState::Downloading || t.state == TaskState::Queued) {
+                        if (cfg_.auto_resume_on_boot) {
+                            pkg_installer::resume_stream(existing_bgft);
+                            t.state = TaskState::Downloading;
+                            ++resumed_count;
+                        } else {
+                            t.state = TaskState::Paused;
+                        }
+                    }
+                } else if (t.state == TaskState::Downloading || t.state == TaskState::Queued || t.state == TaskState::Installing) {
+                    if (cfg_.auto_resume_on_boot) {
+                        t.state = TaskState::Queued;
+                        ++resumed_count;
+                    } else {
+                        t.state = TaskState::Paused;
+                    }
+                }
             } else if (file_exists(t.final_path)) {
                 t.downloaded_bytes = get_file_size(t.final_path);
                 if (t.total_bytes == 0) t.total_bytes = t.downloaded_bytes;
@@ -561,7 +724,6 @@ void DownloadManager::load_queue() {
                               ? TaskState::Installing
                               : TaskState::Downloaded;
             } else {
-                // Check actual partial file size on disk
                 uint64_t disk_bytes = get_file_size(t.part_path);
                 t.downloaded_bytes = disk_bytes;
                 if (t.state == TaskState::Downloading || t.state == TaskState::Queued || t.state == TaskState::Installing) {
@@ -579,8 +741,8 @@ void DownloadManager::load_queue() {
         save_queue_locked();
         if (resumed_count > 0) {
             push_toast(cfg_.is_arabic()
-                ? ("تم استئناف " + std::to_string(resumed_count) + " تحميل تلقائياً بعد التشغيل")
-                : ("Auto-resumed " + std::to_string(resumed_count) + " download(s) after reboot"));
+                ? ("تم استئناف " + std::to_string(resumed_count) + " تثبيت مباشر تلقائياً")
+                : ("Auto-resumed " + std::to_string(resumed_count) + " stream-install(s)"));
         }
     } catch (...) {
         // Ignore corrupted queue file
@@ -589,31 +751,49 @@ void DownloadManager::load_queue() {
 
 void DownloadManager::worker_loop() {
     while (!stop_flag_.load()) {
+        std::string next_stream_id;
         std::string next_dl_id;
         std::string next_inst_id;
+        bool has_active_stream = false;
 
         {
             std::unique_lock<std::mutex> lk(mtx_);
-            cv_.wait_for(lk, std::chrono::milliseconds(400), [&] {
+            cv_.wait_for(lk, std::chrono::milliseconds(300), [&] {
                 if (stop_flag_.load()) return true;
                 for (const auto& t : tasks_) {
-                    if (t.state == TaskState::Installing || t.state == TaskState::Queued) return true;
+                    if (t.state == TaskState::Installing) return true;
+                    if (t.state == TaskState::Queued) return true;
                 }
                 return false;
             });
 
             if (stop_flag_.load()) break;
 
-            // Prioritize pending installs first so HDD space frees quickly
             for (const auto& t : tasks_) {
-                if (t.state == TaskState::Installing) {
+                if (t.stream_mode && t.state == TaskState::Downloading && t.bgft_task_id >= 0) {
+                    has_active_stream = true;
+                    break;
+                }
+            }
+
+            // 1. Prioritize legacy pending installs so disk space frees immediately
+            for (const auto& t : tasks_) {
+                if (!t.stream_mode && t.state == TaskState::Installing) {
                     next_inst_id = t.id;
                     break;
                 }
             }
+
+            // 2. Pick next queued task (sequential stream-install keeps PS4 HDD & Wi-Fi at peak speed)
             if (next_inst_id.empty()) {
                 for (const auto& t : tasks_) {
-                    if (t.state == TaskState::Queued) {
+                    if (t.state != TaskState::Queued) continue;
+                    if (t.stream_mode) {
+                        if (!has_active_stream) {
+                            next_stream_id = t.id;
+                            break;
+                        }
+                    } else {
                         next_dl_id = t.id;
                         break;
                     }
@@ -621,11 +801,263 @@ void DownloadManager::worker_loop() {
             }
         }
 
+        if (has_active_stream) {
+            poll_active_streams();
+        }
+
         if (!next_inst_id.empty()) {
             process_install(next_inst_id);
+        } else if (!next_stream_id.empty()) {
+            process_stream_start(next_stream_id);
         } else if (!next_dl_id.empty()) {
             process_download(next_dl_id);
         }
+    }
+}
+
+void DownloadManager::process_stream_start(const std::string& task_id) {
+    std::string url;
+    std::string title;
+    std::map<std::string, std::string> headers;
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == task_id; });
+        if (it == tasks_.end() || it->state != TaskState::Queued || !it->stream_mode) return;
+        it->state = TaskState::Downloading;
+        it->error_message.clear();
+        it->speed_bps = 0.0;
+        url = it->url;
+        title = it->title;
+        headers = it->custom_headers;
+        save_queue_locked();
+    }
+
+    // Step 1: Zero-disk 4 KB remote PKG header probe!
+    PkgMetadata meta = pkg_installer::probe_remote_pkg(url, headers);
+    if (stop_flag_.load()) return;
+
+    if (!meta.valid) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == task_id; });
+        if (it == tasks_.end() || it->state != TaskState::Downloading) return;
+
+        bool transient = (meta.error.find("Network error") != std::string::npos);
+        if (transient && it->retry_count < 3) {
+            it->retry_count++;
+            it->state = TaskState::Queued;
+            it->error_message = "Reconnecting (" + std::to_string(it->retry_count) + "/3)...";
+        } else {
+            it->state = TaskState::Error;
+            it->error_message = meta.error;
+            push_toast(cfg_.is_arabic() ? ("فشل فحص الحزمة: " + meta.error) : ("PKG probe failed: " + meta.error));
+        }
+        save_queue_locked();
+        return;
+    }
+
+    // Ensure StreamProxy is running
+    if (!stream_proxy_.is_running()) {
+        stream_proxy_.start(cfg_.stream_proxy_port);
+    }
+
+    // Step 2: Register deterministic stream + BGFT JSON manifest
+    // Route directly when plain http:// with no redirect and no custom headers (enables PS4 Rest Mode!).
+    // Otherwise route through embedded zero-disk StreamProxy (handles HTTPS TLS 1.3, redirects, Cookies, Referer).
+    bool prefer_direct = (url.rfind("http://", 0) == 0 &&
+                          meta.final_url.rfind("http://", 0) == 0 &&
+                          meta.final_url == url &&
+                          headers.empty());
+    bool via_proxy = false;
+    std::string manifest_url = stream_proxy_.register_stream(
+        task_id,
+        url,
+        title,
+        meta.effective_size(),
+        meta.digest_hex,
+        headers,
+        prefer_direct,
+        &via_proxy
+    );
+
+    // Step 3: Register & start native BGFT simultaneous download+install task (1x space, zero temp file!)
+    StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == task_id; });
+    if (it == tasks_.end()) {
+        if (sres.ok && sres.task_id >= 0) pkg_installer::cancel_stream(sres.task_id);
+        stream_proxy_.unregister_stream(task_id);
+        return;
+    }
+
+    // If user paused or deleted while probing
+    if (it->state != TaskState::Downloading) {
+        if (sres.ok && sres.task_id >= 0) {
+            if (it->state == TaskState::Paused) {
+                it->bgft_task_id = sres.task_id;
+                pkg_installer::pause_stream(sres.task_id);
+            } else {
+                pkg_installer::cancel_stream(sres.task_id);
+                stream_proxy_.unregister_stream(task_id);
+            }
+        }
+        save_queue_locked();
+        return;
+    }
+
+    it->content_id = meta.content_id;
+    if (it->title_id.empty()) it->title_id = meta.title_id;
+    it->content_type = meta.content_type;
+    it->digest_hex = meta.digest_hex;
+    it->total_bytes = meta.effective_size();
+    it->supports_range = meta.supports_range;
+    it->via_proxy = via_proxy;
+
+    if (sres.already_installed) {
+        it->state = TaskState::Installed;
+        it->downloaded_bytes = it->total_bytes;
+        it->install_percent = 100;
+        it->bgft_task_id = -1;
+        stream_proxy_.unregister_stream(task_id);
+        push_toast(cfg_.is_arabic() ? ("مثبّت مسبقاً: " + title) : ("Already installed: " + title));
+    } else if (!sres.ok) {
+        it->state = TaskState::Error;
+        it->error_message = sres.message;
+        it->bgft_task_id = -1;
+        stream_proxy_.unregister_stream(task_id);
+        push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
+    } else {
+        it->bgft_task_id = sres.task_id;
+        it->bgft_seen_active = false;
+        it->last_polled_ms = now_steady_ms();
+        it->last_polled_bytes = 0;
+        it->error_message.clear();
+        push_toast(cfg_.is_arabic()
+            ? ("جاري التحميل والتثبيت المباشر (1x): " + title)
+            : ("Stream-Installing (1x space): " + title));
+    }
+    save_queue_locked();
+}
+
+void DownloadManager::poll_active_streams() {
+    struct ActiveRef {
+        std::string id;
+        int32_t bgft_id;
+    };
+    std::vector<ActiveRef> active;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& t : tasks_) {
+            if (t.stream_mode && t.state == TaskState::Downloading && t.bgft_task_id >= 0) {
+                active.push_back({t.id, t.bgft_task_id});
+            }
+        }
+    }
+
+    int64_t now_ms = now_steady_ms();
+    bool need_save = false;
+
+    for (const auto& ref : active) {
+        StreamProgress sp = pkg_installer::get_stream_progress(ref.bgft_id);
+        StreamStats pstats = stream_proxy_.stats_for(ref.id);
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == ref.id; });
+        if (it == tasks_.end() || it->state != TaskState::Downloading || it->bgft_task_id != ref.bgft_id) {
+            continue;
+        }
+
+        if (!sp.found) {
+            // Task left PS4 BGFT active queue
+            if (it->bgft_seen_active) {
+                bool reached_end = (it->total_bytes > 0 &&
+                                    (it->downloaded_bytes >= it->total_bytes ||
+                                     (it->downloaded_bytes * 100ULL >= it->total_bytes * 98ULL))) ||
+                                   (it->install_percent >= 99);
+                if (reached_end) {
+                    it->state = TaskState::Installed;
+                    it->downloaded_bytes = it->total_bytes;
+                    it->install_percent = 100;
+                    it->speed_bps = 0.0;
+                    it->bgft_task_id = -1;
+                    stream_proxy_.unregister_stream(it->id);
+                    pkg_installer::notify_system("Installed: " + it->title);
+                    push_toast(cfg_.is_arabic() ? ("تم التثبيت بنجاح: " + it->title) : ("Installed: " + it->title));
+                } else {
+                    it->state = TaskState::Paused;
+                    it->speed_bps = 0.0;
+                    it->bgft_task_id = -1;
+                }
+                need_save = true;
+            }
+            continue;
+        }
+
+        it->bgft_seen_active = true;
+
+        if (sp.error_code != 0) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "BGFT error: 0x%08X", static_cast<uint32_t>(sp.error_code));
+            it->state = TaskState::Error;
+            it->error_message = buf;
+            it->speed_bps = 0.0;
+            it->bgft_task_id = -1;
+            stream_proxy_.unregister_stream(it->id);
+            push_toast(cfg_.is_arabic() ? ("خطأ في التثبيت المباشر: " + it->error_message) : it->error_message);
+            need_save = true;
+            continue;
+        }
+
+        if (sp.total > 0) it->total_bytes = sp.total;
+        if (sp.transferred >= it->downloaded_bytes) {
+            it->downloaded_bytes = sp.transferred;
+        }
+
+        if (it->total_bytes > 0) {
+            int pct = static_cast<int>((it->downloaded_bytes * 100ULL) / it->total_bytes);
+            if (pct > 100) pct = 100;
+            it->install_percent = pct;
+        } else if (sp.local_copy_percent > 0) {
+            it->install_percent = sp.local_copy_percent;
+        }
+
+        // Compute smooth speed from BGFT transferred byte delta (fallback to StreamProxy telemetry)
+        if (it->last_polled_ms > 0 && now_ms > it->last_polled_ms) {
+            int64_t dt_ms = now_ms - it->last_polled_ms;
+            if (dt_ms >= 250) {
+                uint64_t dbytes = (it->downloaded_bytes > it->last_polled_bytes)
+                                      ? (it->downloaded_bytes - it->last_polled_bytes)
+                                      : 0;
+                double inst = static_cast<double>(dbytes) / (dt_ms / 1000.0);
+                if (inst <= 0.0 && it->via_proxy && pstats.speed_bps > 0.0) {
+                    inst = pstats.speed_bps;
+                }
+                it->speed_bps = (it->speed_bps > 0.0) ? (it->speed_bps * 0.6 + inst * 0.4) : inst;
+                it->last_polled_bytes = it->downloaded_bytes;
+                it->last_polled_ms = now_ms;
+            }
+        } else {
+            it->last_polled_bytes = it->downloaded_bytes;
+            it->last_polled_ms = now_ms;
+        }
+
+        if (sp.completed) {
+            it->state = TaskState::Installed;
+            if (it->total_bytes > 0) it->downloaded_bytes = it->total_bytes;
+            it->install_percent = 100;
+            it->speed_bps = 0.0;
+            it->bgft_task_id = -1;
+            stream_proxy_.unregister_stream(it->id);
+            pkg_installer::notify_system("Installed: " + it->title);
+            push_toast(cfg_.is_arabic() ? ("تم التثبيت بنجاح: " + it->title) : ("Installed: " + it->title));
+            need_save = true;
+        }
+    }
+
+    if (need_save) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        save_queue_locked();
     }
 }
 
@@ -693,9 +1125,10 @@ void DownloadManager::process_download(const std::string& task_id) {
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PS4-PKG-Store/1.0 (OpenOrbis)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PS4-PKG-Store/2.0 (OpenOrbis)");
     if (hdr_list) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
     }
@@ -726,7 +1159,6 @@ void DownloadManager::process_download(const std::string& task_id) {
     if (hdr_list) curl_slist_free_all(hdr_list);
     curl_easy_cleanup(curl);
 
-    // Handle HTTP 416 when file is already 100% downloaded on disk
     bool already_complete = (final_http == 416 && resume_offset > 0 &&
                              (expected_total == 0 || resume_offset >= expected_total));
 
@@ -771,7 +1203,6 @@ void DownloadManager::process_download(const std::string& task_id) {
         return;
     }
 
-    // Transient network drop: auto-retry up to 3 times with resume!
     if (!ctx.http_error && final_http == 0 && t->retry_count < 3 && !stop_flag_.load()) {
         t->retry_count++;
         t->state = TaskState::Queued;

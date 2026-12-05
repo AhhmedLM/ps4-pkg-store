@@ -14,10 +14,12 @@ struct AppConfig {
     std::string language = "ar"; // "ar" or "en"
     std::string data_dir;        // /data/ps4_pkg_store on PS4
     std::string download_dir;    // /data/ps4_pkg_store/pkgs or /mnt/usb0/pkgs
+    bool stream_install = true;  // True = install directly during download via BGFT (1x space, zero temp file)
     bool auto_install = true;
     bool auto_delete_after_install = true;
     bool auto_resume_on_boot = true;
     int web_bridge_port = 8080;
+    int stream_proxy_port = 8081;
     int active_source_index = 0;
     std::vector<StoreSource> sources;
 

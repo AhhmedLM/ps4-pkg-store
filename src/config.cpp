@@ -150,6 +150,9 @@ AppConfig load(const std::string& override_data_dir) {
             std::string d = j["download_dir"].get<std::string>();
             if (!d.empty()) cfg.download_dir = d;
         }
+        if (j.contains("stream_install") && j["stream_install"].is_boolean()) {
+            cfg.stream_install = j["stream_install"].get<bool>();
+        }
         if (j.contains("auto_install") && j["auto_install"].is_boolean()) {
             cfg.auto_install = j["auto_install"].get<bool>();
         }
@@ -162,6 +165,10 @@ AppConfig load(const std::string& override_data_dir) {
         if (j.contains("web_bridge_port") && j["web_bridge_port"].is_number_integer()) {
             int p = j["web_bridge_port"].get<int>();
             if (p >= 1024 && p <= 65535) cfg.web_bridge_port = p;
+        }
+        if (j.contains("stream_proxy_port") && j["stream_proxy_port"].is_number_integer()) {
+            int p = j["stream_proxy_port"].get<int>();
+            if (p >= 1024 && p <= 65535) cfg.stream_proxy_port = p;
         }
         if (j.contains("active_source_index") && j["active_source_index"].is_number_integer()) {
             cfg.active_source_index = j["active_source_index"].get<int>();
@@ -196,10 +203,12 @@ bool save(const AppConfig& cfg) {
     json j;
     j["language"] = cfg.language;
     j["download_dir"] = cfg.download_dir;
+    j["stream_install"] = cfg.stream_install;
     j["auto_install"] = cfg.auto_install;
     j["auto_delete_after_install"] = cfg.auto_delete_after_install;
     j["auto_resume_on_boot"] = cfg.auto_resume_on_boot;
     j["web_bridge_port"] = cfg.web_bridge_port;
+    j["stream_proxy_port"] = cfg.stream_proxy_port;
     j["active_source_index"] = cfg.active_source_index;
     j["sources"] = json::array();
     for (const auto& s : cfg.sources) {

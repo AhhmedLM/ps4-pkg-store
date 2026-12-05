@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "stream_proxy.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -28,12 +29,20 @@ struct DownloadTask {
     std::string id;
     std::string title;
     std::string title_id;
+    std::string content_id;
     std::string url;
     std::string part_path;
     std::string final_path;
+    std::string digest_hex;
     std::map<std::string, std::string> custom_headers;
 
     TaskState state = TaskState::Queued;
+    bool stream_mode = true;      // True = simultaneous download + install via BGFT (1x space, zero temp file)
+    bool via_proxy = false;       // True = BGFT pulls through embedded zero-disk StreamProxy
+    uint32_t content_type = 0x1A; // 0x1A=GD, 0x1B=AC, 0x1C=AL, 0x1E=DP
+    int32_t bgft_task_id = -1;
+    bool bgft_seen_active = false;
+
     uint64_t downloaded_bytes = 0;
     uint64_t total_bytes = 0;
     double speed_bps = 0.0;
@@ -43,11 +52,15 @@ struct DownloadTask {
     std::string error_message;
     int64_t created_at = 0;
 
+    // Internal polling telemetry for speed computation
+    uint64_t last_polled_bytes = 0;
+    int64_t last_polled_ms = 0;
+
     float progress_ratio() const {
         if (state == TaskState::Installed) return 1.0f;
-        if (state == TaskState::Installing) return install_percent / 100.0f;
+        if (!stream_mode && state == TaskState::Installing) return install_percent / 100.0f;
         if (state == TaskState::Downloaded) return 1.0f;
-        if (total_bytes == 0) return 0.0f;
+        if (total_bytes == 0) return install_percent / 100.0f;
         float r = static_cast<float>(downloaded_bytes) / static_cast<float>(total_bytes);
         return r > 1.0f ? 1.0f : (r < 0.0f ? 0.0f : r);
     }
@@ -58,11 +71,14 @@ public:
     explicit DownloadManager(AppConfig& cfg);
     ~DownloadManager();
 
-    // Starts background download/install worker thread and loads persisted queue.json.
+    // Starts embedded zero-disk StreamProxy, loads persisted queue.json, and starts worker thread.
     void start();
     void stop();
 
-    // Enqueues a new PKG URL for resumable download & install. Returns task ID.
+    int stream_proxy_port() const { return stream_proxy_.port(); }
+    bool is_stream_proxy_running() const { return stream_proxy_.is_running(); }
+
+    // Enqueues a new PKG URL for direct stream-install (or legacy disk download if stream_install is disabled).
     std::string enqueue(
         const std::string& title,
         const std::string& url,
@@ -93,12 +109,15 @@ public:
 private:
     void load_queue();
     void worker_loop();
+    void process_stream_start(const std::string& task_id);
+    void poll_active_streams();
     void process_download(const std::string& task_id);
     void process_install(const std::string& task_id);
     void push_toast(const std::string& msg);
     std::string make_safe_id(const std::string& seed);
 
     AppConfig& cfg_;
+    StreamProxy stream_proxy_;
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     std::vector<DownloadTask> tasks_;

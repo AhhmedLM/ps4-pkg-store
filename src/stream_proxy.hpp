@@ -1,0 +1,86 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+struct StreamStats {
+    uint64_t bytes_streamed = 0;
+    double speed_bps = 0.0;
+    int active_connections = 0;
+};
+
+struct StreamEntry {
+    std::string id;
+    std::string upstream_url;
+    std::string filename;
+    uint64_t package_size = 0;
+    std::map<std::string, std::string> custom_headers;
+    std::string manifest_json;
+    bool via_proxy = true;
+    uint64_t bytes_streamed = 0;
+    double speed_bps = 0.0;
+    int active_connections = 0;
+};
+
+// Lightweight, zero-disk-usage multi-threaded HTTP/1.1 streaming proxy & BGFT JSON manifest server.
+// Allows PS4's native libSceBgft to download and install PKGs simultaneously (1x storage, zero temp files)
+// even from HTTPS (TLS 1.3), redirected (GitHub Releases), or header-authenticated (Cookie/Referer) URLs.
+class StreamProxy {
+public:
+    StreamProxy();
+    ~StreamProxy();
+
+    // Starts HTTP listener on preferred_port (or scans preferred_port..preferred_port+18 if busy;
+    // pass 0 for an ephemeral port).
+    bool start(int preferred_port = 8081);
+    void stop();
+
+    bool is_running() const { return running_.load(); }
+    int port() const { return port_.load(); }
+    std::string base_url() const;
+
+    // Registers a PKG stream and builds its BGFT piece manifest JSON.
+    // If prefer_direct_http is true and upstream_url is plain http:// with no custom headers,
+    // the manifest points BGFT directly to upstream_url (allowing PS4 Rest Mode / background completion).
+    // Otherwise, the manifest routes BGFT through this zero-disk local HTTP proxy (/stream/<id>.pkg).
+    // Returns the manifest URL (http://<host>:<port>/manifest/<id>.json).
+    std::string register_stream(
+        const std::string& id,
+        const std::string& upstream_url,
+        const std::string& filename,
+        uint64_t package_size,
+        const std::string& digest_hex,
+        const std::map<std::string, std::string>& headers = {},
+        bool prefer_direct_http = true,
+        bool* out_via_proxy = nullptr
+    );
+
+    void unregister_stream(const std::string& id);
+    bool has_stream(const std::string& id) const;
+    bool is_proxied(const std::string& id) const;
+    StreamStats stats_for(const std::string& id) const;
+
+private:
+    void accept_loop();
+    void handle_client(int client_fd);
+    void serve_stream(
+        int client_fd,
+        const std::string& method,
+        const StreamEntry& entry,
+        const std::string& range_header
+    );
+
+    int listen_fd_ = -1;
+    std::atomic<int> port_{0};
+    std::atomic<bool> running_{false};
+    std::atomic<int> active_workers_{0};
+    std::thread accept_thread_;
+
+    mutable std::mutex mtx_;
+    std::unordered_map<std::string, StreamEntry> entries_;
+};

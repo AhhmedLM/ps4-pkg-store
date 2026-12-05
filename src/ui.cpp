@@ -480,7 +480,7 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
                     config::ensure_dir(cfg_.download_dir);
                     break;
                 case 3:
-                    cfg_.auto_install = !cfg_.auto_install;
+                    cfg_.stream_install = !cfg_.stream_install;
                     break;
                 case 4:
                     cfg_.auto_delete_after_install = !cfg_.auto_delete_after_install;
@@ -761,12 +761,14 @@ void AppUI::render_downloads_tab(uint32_t) {
     draw_rounded_box(x0, y0, w0, 58, 14, theme::SURFACE_BASE);
     draw_rounded_border(x0, y0, w0, 58, 14, theme::BORDER_DIM, 1);
 
-    std::string hdr_title = tr("طابور التحميل والتثبيت المباشر", "Resumable Download & Install Queue") +
+    std::string hdr_title = tr("طابور التحميل والتثبيت المباشر", "Direct Stream-Install Queue") +
                             " (" + std::to_string(tasks.size()) + ")";
     draw_text(F_MD, hdr_title, cfg_.is_arabic() ? (x0 + w0 - 22) : (x0 + 22), y0 + 14, theme::TEXT_PRIMARY, cfg_.is_arabic() ? 2 : 0);
 
-    std::string resume_badge = tr("يدعم الاستئناف تلقائياً بعد إطفاء الجهاز", "Auto-Resumes After Power Off");
-    draw_pill(cfg_.is_arabic() ? (x0 + 18) : (x0 + w0 - 380), y0 + 11, 362, 36, {18, 42, 30, 230}, theme::ACCENT_DIM, F_XS, resume_badge, theme::ACCENT_BRIGHT);
+    std::string resume_badge = cfg_.stream_install
+        ? tr("تثبيت أثناء التحميل • بدون ضعف المساحة", "Installs While Downloading • 1x Space")
+        : tr("يدعم الاستئناف تلقائياً بعد إطفاء الجهاز", "Auto-Resumes After Power Off");
+    draw_pill(cfg_.is_arabic() ? (x0 + 18) : (x0 + w0 - 410), y0 + 11, 392, 36, {18, 42, 30, 230}, theme::ACCENT_DIM, F_XS, resume_badge, theme::ACCENT_BRIGHT);
 
     const int list_y = y0 + 74;
     if (tasks.empty()) {
@@ -811,7 +813,10 @@ void AppUI::render_downloads_tab(uint32_t) {
                 st_txt = tr("في الانتظار", "QUEUED"); break;
             case TaskState::Downloading:
                 st_bg = {16, 48, 32, 255}; st_fg = theme::ACCENT_BRIGHT;
-                st_txt = tr("جاري التحميل", "DOWNLOADING"); break;
+                st_txt = t.stream_mode
+                    ? tr("تحميل وتثبيت مباشر", "STREAM INSTALL")
+                    : tr("جاري التحميل", "DOWNLOADING");
+                break;
             case TaskState::Paused:
                 st_bg = theme::WARNING_BG; st_fg = theme::WARNING;
                 st_txt = tr("متوقف مؤقتاً", "PAUSED"); break;
@@ -831,8 +836,8 @@ void AppUI::render_downloads_tab(uint32_t) {
 
         // Top row: Title + Status Badge
         bool ar = cfg_.is_arabic();
-        draw_text_clipped(F_MD, t.title, ar ? (x0 + w0 - 24) : (x0 + 24), ry + 16, w0 - 300, theme::TEXT_PRIMARY, ar ? 2 : 0);
-        draw_pill(ar ? (x0 + 22) : (x0 + w0 - 220), ry + 14, 198, 34, st_bg, st_fg, F_XS, st_txt, st_fg);
+        draw_text_clipped(F_MD, t.title, ar ? (x0 + w0 - 24) : (x0 + 24), ry + 16, w0 - 320, theme::TEXT_PRIMARY, ar ? 2 : 0);
+        draw_pill(ar ? (x0 + 22) : (x0 + w0 - 236), ry + 14, 214, 34, st_bg, st_fg, F_XS, st_txt, st_fg);
 
         // Middle: Matte Progress Bar
         const int bar_x = x0 + 24;
@@ -853,7 +858,9 @@ void AppUI::render_downloads_tab(uint32_t) {
         std::string left_meta = config::format_bytes(t.downloaded_bytes) + " / " +
                                 (t.total_bytes > 0 ? config::format_bytes(t.total_bytes) : "...") +
                                 "   (" + std::to_string(pct) + "%)";
-        if (t.supports_range && t.state != TaskState::Installed) {
+        if (t.stream_mode && t.state != TaskState::Installed) {
+            left_meta += t.via_proxy ? "   •   BGFT 1x (Proxy)" : "   •   BGFT 1x (Direct)";
+        } else if (t.supports_range && t.state != TaskState::Installed) {
             left_meta += "   •   HTTP Range";
         }
         draw_text(F_XS, left_meta, bar_x, ry + 88, theme::TEXT_SECONDARY, 0);
@@ -971,10 +978,10 @@ void AppUI::render_web_bridge_tab(uint32_t) {
           "يدعم إضافة الترويسات المخصصة (Cookie / Referer) ومصادر الكتالوج الخاصة بك.",
           "Supports optional custom HTTP headers (Cookie/Referer) and custom JSON store feeds." },
         { "3",
-          "أغلق الجوال تماماً — الـ PS4 يكمل التحميل والتثبيت بنفسه",
-          "Close your phone — PS4 downloads, resumes, and installs natively",
-          "يُحفظ التقدم تلقائياً على القرص، ولو طفيت الجهاز يكمل من آخر بايت عند التشغيل!",
-          "Progress is saved atomically on HDD; even after power-off it resumes from the exact byte!" }
+          "الـ PS4 يحمّل ويثبّت في نفس الوقت بدون ضعف المساحة",
+          "PS4 downloads & installs simultaneously with 1x storage",
+          "التثبيت يتم مباشرة أثناء التحميل عبر BGFT بدون حفظ ملف مؤقت مكرر على الهارد!",
+          "Installs on the fly via native BGFT with zero temporary duplicate PKG on HDD!" }
     };
 
     int sy = y0 + 168;
@@ -1024,13 +1031,16 @@ void AppUI::render_settings_tab(uint32_t) {
           cfg_.is_arabic() ? "العربية (Arabic)" : "English (الإنجليزية)", true, false },
         { tr("مصدر المعرض النشط", "Active Store Catalog"),
           cfg_.active_source_name(), true, false },
-        { tr("مسار حفظ ملفات PKG", "PKG Download Storage"),
+        { tr("مسار الحفظ الاحتياطي (عند إيقاف البث)", "Fallback Storage Path (Legacy Mode)"),
           cfg_.download_dir, true, false },
-        { tr("التثبيت التلقائي بعد اكتمال التحميل", "Auto-Install After Download"),
-          cfg_.auto_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.auto_install, true },
-        { tr("حذف ملف PKG تلقائياً بعد التثبيت", "Auto-Delete PKG After Install"),
-          cfg_.auto_delete_after_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.auto_delete_after_install, true },
-        { tr("استئناف التحميل تلقائياً بعد إطفاء الجهاز", "Auto-Resume Downloads After Reboot"),
+        { tr("التثبيت المباشر أثناء التحميل (بدون ضعف المساحة)", "Direct Stream-Install (1x Space)"),
+          cfg_.stream_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.stream_install, true },
+        { tr("حذف ملف PKG بعد التثبيت (الوضع التقليدي)", "Auto-Delete PKG (Legacy Mode)"),
+          cfg_.stream_install
+              ? tr("بث مباشر", "1x Stream")
+              : (cfg_.auto_delete_after_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF")),
+          cfg_.stream_install || cfg_.auto_delete_after_install, true },
+        { tr("استئناف المهام تلقائياً بعد التشغيل", "Auto-Resume Tasks On Boot"),
           cfg_.auto_resume_on_boot ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.auto_resume_on_boot, true }
     };
 
@@ -1048,7 +1058,7 @@ void AppUI::render_settings_tab(uint32_t) {
 
         draw_text(F_MD, rows[i].label, ar ? (x0 + left_w - 28) : (x0 + 28), ry + 32, theme::TEXT_PRIMARY, ar ? 2 : 0);
 
-        int pill_w = rows[i].is_toggle ? 140 : 380;
+        int pill_w = rows[i].is_toggle ? 156 : 380;
         int pill_x = ar ? (x0 + 24) : (x0 + left_w - pill_w - 24);
         SDL_Color pbg = rows[i].is_toggle
             ? (rows[i].is_on ? SDL_Color{18, 52, 34, 255} : theme::SURFACE_ELEVATED)
@@ -1093,17 +1103,17 @@ void AppUI::render_settings_tab(uint32_t) {
     if (ar) {
         draw_text(F_SM, "نحن غير مسؤولين عن روابط التحميل أو محتوى المصادر", rtx, disc_y + 84, theme::TEXT_SECONDARY, 2);
         draw_text(F_SM, "الخارجية المضافة من قبل المستخدم.", rtx, disc_y + 120, theme::TEXT_SECONDARY, 2);
-        draw_text(F_SM, "هذا التطبيق مجرد أداة لإدارة وتحميل وتثبيت حزم PKG", rtx, disc_y + 168, theme::TEXT_MUTED, 2);
-        draw_text(F_SM, "مباشرة على PS4 بدلاً من نقلها عبر الفلاش، مع دعم", rtx, disc_y + 204, theme::TEXT_MUTED, 2);
-        draw_text(F_SM, "الاستئناف الكامل حتى بعد إطفاء الجهاز.", rtx, disc_y + 240, theme::TEXT_MUTED, 2);
+        draw_text(F_SM, "هذا التطبيق أداة تثبيت مباشر لحزم PKG أثناء التحميل", rtx, disc_y + 168, theme::TEXT_MUTED, 2);
+        draw_text(F_SM, "عبر نظام BGFT الأصلي ليكون أسرع ولا يحتاج ضعف", rtx, disc_y + 204, theme::TEXT_MUTED, 2);
+        draw_text(F_SM, "المساحة التخزينية على جهاز PS4.", rtx, disc_y + 240, theme::TEXT_MUTED, 2);
     } else {
         draw_text(F_SM, "We are not responsible for external download URLs", rtx, disc_y + 84, theme::TEXT_SECONDARY, 0);
         draw_text(F_SM, "or third-party catalog sources added by the user.", rtx, disc_y + 120, theme::TEXT_SECONDARY, 0);
-        draw_text(F_SM, "This app is a direct PKG download & install manager", rtx, disc_y + 168, theme::TEXT_MUTED, 0);
-        draw_text(F_SM, "built with OpenOrbis supporting power-off resume.", rtx, disc_y + 204, theme::TEXT_MUTED, 0);
+        draw_text(F_SM, "Streams & installs PS4 PKG files on the fly via", rtx, disc_y + 168, theme::TEXT_MUTED, 0);
+        draw_text(F_SM, "native BGFT for faster speed and 1x HDD space.", rtx, disc_y + 204, theme::TEXT_MUTED, 0);
     }
 
-    draw_text(F_XS, "PS4 PKG Store v1.0.0  •  OpenOrbis Native PKG", rtx, disc_y + disc_h - 46, theme::ACCENT, ralign);
+    draw_text(F_XS, "PS4 PKG Store v2.0.0  •  BGFT Direct Stream-Install", rtx, disc_y + disc_h - 46, theme::ACCENT, ralign);
 }
 
 void AppUI::render_detail_modal(uint32_t) {
@@ -1142,15 +1152,18 @@ void AppUI::render_detail_modal(uint32_t) {
     draw_rounded_border(mx + 38, my + 286, mw - 76, 62, 12, theme::BORDER_DIM, 1);
     draw_text_clipped(F_XS, modal_item_.pkg_url, mx + 56, my + 306, mw - 112, theme::TEXT_MUTED, 0);
 
-    // Resume note
-    draw_text(F_XS, tr("سيتم تحميل ملف PKG مع دعم الاستئناف الكامل ثم تثبيته مباشرة على الجهاز.",
-                       "Downloads with full HTTP Range resume support, then installs directly onto your PS4."),
-              mx + mw / 2, my + 374, theme::ACCENT, 1);
+    // Stream-install note
+    std::string note = cfg_.stream_install
+        ? tr("يتم التحميل والتثبيت مباشرة في نفس الوقت عبر BGFT بدون ملف مؤقت أو مضاعفة المساحة!",
+             "Streams & installs simultaneously via PS4 BGFT — faster with zero duplicate storage!")
+        : tr("سيتم تحميل ملف PKG مع دعم الاستئناف الكامل ثم تثبيته مباشرة على الجهاز.",
+             "Downloads with full HTTP Range resume support, then installs directly onto your PS4.");
+    draw_text(F_XS, note, mx + mw / 2, my + 374, theme::ACCENT, 1);
 
-            // Action Buttons
+    // Action Buttons
     const int btn_y = my + mh - 92;
     draw_pill(mx + mw / 2 - 320, btn_y, 340, 56, theme::ACCENT, theme::ACCENT_BRIGHT, F_MD,
-              tr("[X]  تحميل وتثبيت الآن", "[X]  Download & Install"), theme::TEXT_ON_ACCENT);
+              tr("[X]  تثبيت مباشر الآن", "[X]  Stream-Install Now"), theme::TEXT_ON_ACCENT);
     draw_pill(mx + mw / 2 + 46, btn_y, 260, 56, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_MD,
               tr("[O]  رجوع", "[O]  Back"), theme::TEXT_SECONDARY);
 }

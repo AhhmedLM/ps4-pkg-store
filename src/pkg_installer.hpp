@@ -2,17 +2,28 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 
 struct PkgMetadata {
     bool valid = false;
-    std::string content_id;   // 36-char e.g. IV0000-APOL00004_00-APOLLO0000000000
-    std::string title_id;     // 9-char  e.g. APOL00004
-    uint64_t header_pkg_size = 0;
-    uint64_t actual_file_size = 0;
-    uint32_t content_type = 0; // 0x1A=GD(Game/App), 0x1B=AC(DLC), 0x1C=AL, 0x1E=DP(Patch)
+    std::string content_id;       // 36-char e.g. IV0000-APOL00004_00-APOLLO0000000000
+    std::string title_id;         // 9-char  e.g. APOL00004
+    uint64_t header_pkg_size = 0; // From PKG header offset 0x430 (big-endian uint64)
+    uint64_t actual_file_size = 0;// From local stat() or HTTP Content-Range/Content-Length
+    uint32_t content_type = 0x1A; // 0x1A=GD(Game/App), 0x1B=AC(DLC), 0x1C=AL, 0x1E=DP(Patch)
+    uint32_t content_flags = 0;   // From PKG header offset 0x78 (big-endian uint32)
+    bool is_patch = false;
     std::string package_type_str = "PS4GD";
+    std::string digest_hex;       // 64-char lowercase hex from PKG header offset 0xFE0..0xFFF
+    std::string final_url;        // Resolved effective URL after HTTP redirects
+    bool supports_range = true;
     std::string error;
+
+    uint64_t effective_size() const {
+        if (actual_file_size > 0) return actual_file_size;
+        return header_pkg_size;
+    }
 };
 
 struct InstallResult {
@@ -21,17 +32,67 @@ struct InstallResult {
     std::string message;
 };
 
+struct StreamInstallResult {
+    bool ok = false;
+    bool already_installed = false;
+    int32_t task_id = -1;
+    int32_t error_code = 0;
+    std::string message;
+};
+
+struct StreamProgress {
+    bool found = false;
+    bool completed = false;
+    bool paused = false;
+    int32_t error_code = 0;
+    uint64_t transferred = 0;
+    uint64_t total = 0;
+    int preparing_percent = 0;
+    int local_copy_percent = 0;
+    uint32_t rest_sec = 0;
+};
+
 namespace pkg_installer {
 
-// Initialize PS4 system modules (BGFT + AppInstUtil + NetCtl). Safe to call once at startup.
+// Initialize PS4 system modules (Net + NetCtl). Safe to call once at startup.
 bool init();
 void shutdown();
+
+// Parses raw PS4 PKG header bytes (at least 0x100 bytes; 0x1000 bytes for full size + digest).
+PkgMetadata parse_pkg_header(const uint8_t* hdr, size_t len, uint64_t fallback_total_size = 0);
 
 // Inspects local .pkg file header (magic 0x7F 'C' 'N' 'T', content_id, title_id, size, type).
 PkgMetadata inspect_pkg(const std::string& pkg_path);
 
-// Installs a local .pkg natively on PS4 via libSceBgft / libSceAppInstUtil.
-// progress_cb receives 0..100 installation progress updates.
+// Zero-disk remote PKG header probe: fetches only the first 4 KB via HTTP Range (0-4095)
+// to extract Content ID, Title ID, Package Type, Patch Flags, Exact Size, and Digest.
+PkgMetadata probe_remote_pkg(
+    const std::string& url,
+    const std::map<std::string, std::string>& custom_headers = {}
+);
+
+// Registers and starts a native PS4 BGFT streaming download+install task via JSON manifest URL.
+// PS4 downloads and installs directly in one pass (1x storage space, zero temporary .pkg file).
+StreamInstallResult register_and_start_stream(
+    const PkgMetadata& meta,
+    const std::string& manifest_url,
+    const std::string& display_title,
+    const std::string& icon_path = ""
+);
+
+// Queries live progress of an active BGFT streaming install task.
+StreamProgress get_stream_progress(int32_t task_id);
+
+// Native BGFT stream controls (pause / resume / cancel & unregister).
+bool pause_stream(int32_t task_id);
+bool resume_stream(int32_t task_id);
+bool cancel_stream(int32_t task_id);
+
+// Finds an existing BGFT task by Content ID (e.g. to re-attach after app restart / PS4 reboot).
+// Returns -1 if not found.
+int32_t find_active_stream_task(const std::string& content_id, uint32_t content_type = 0x1A);
+
+// Legacy local .pkg install (used only if user explicitly disables stream-install mode).
 InstallResult install_local_pkg(
     const std::string& pkg_path,
     const std::string& display_title,

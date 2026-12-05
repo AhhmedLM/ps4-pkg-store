@@ -271,6 +271,8 @@ std::string WebBridgeServer::build_status_json() const {
             {"title", t.title},
             {"title_id", t.title_id},
             {"state", task_state_to_string(t.state)},
+            {"stream_mode", t.stream_mode},
+            {"via_proxy", t.via_proxy},
             {"downloaded_bytes", t.downloaded_bytes},
             {"total_bytes", t.total_bytes},
             {"speed_bps", t.speed_bps},
@@ -289,6 +291,8 @@ std::string WebBridgeServer::build_status_json() const {
         {"ok", true},
         {"ip", pkg_installer::get_local_ip()},
         {"port", port_},
+        {"stream_install", cfg_.stream_install},
+        {"stream_proxy_port", dl_.stream_proxy_port()},
         {"free_space", config::format_bytes(free_b)},
         {"total_space", config::format_bytes(total_b)},
         {"active_source", cfg_.active_source_name()},
@@ -334,7 +338,7 @@ std::string WebBridgeServer::build_dashboard_html() const {
 <div class="wrap">
   <div class="card">
     <h1>PS4 PKG Store <span class="badge" id="disk">PS4 متصل</span></h1>
-    <p class="muted">أرسل رابط ملف <b>.pkg</b> مباشر إلى جهاز PS4، وبمجرد بدء التحميل يمكنك إغلاق الجوال تماماً — سيكمل السوني التحميل والتثبيت تلقائياً حتى لو انطفأ الجهاز.</p>
+    <p class="muted">أرسل رابط ملف <b>.pkg</b> مباشر إلى جهاز PS4 ليبدأ <b>التحميل والتثبيت المباشر في نفس الوقت</b> عبر نظام BGFT (أسرع وبدون الحاجة لضعف المساحة التخزينية).</p>
     <div id="msg"></div>
     <label>اسم اللعبة / التطبيق (اختياري)</label>
     <input id="title" placeholder="مثال: Apollo Save Tool">
@@ -345,7 +349,7 @@ std::string WebBridgeServer::build_dashboard_html() const {
       <label>Cookie</label><input id="cookie" dir="ltr" placeholder="session=...">
       <label>Referer</label><input id="referer" dir="ltr" placeholder="https://...">
     </details>
-    <div class="row"><button class="btn-primary" onclick="sendPkg()">إرسال للـ PS4 وبدء التحميل</button></div>
+    <div class="row"><button class="btn-primary" onclick="sendPkg()">إرسال للـ PS4 وبدء التثبيت المباشر</button></div>
   </div>
 
   <div class="card">
@@ -357,8 +361,8 @@ std::string WebBridgeServer::build_dashboard_html() const {
   </div>
 
   <div class="card">
-    <h1 style="font-size:18px;">قائمة التحميلات على PS4</h1>
-    <div id="tasks"><p class="muted">لا توجد تحميلات حالياً.</p></div>
+    <h1 style="font-size:18px;">قائمة التثبيت المباشر على PS4</h1>
+    <div id="tasks"><p class="muted">لا توجد مهام حالياً.</p></div>
   </div>
 
   <div class="notice">إخلاء مسؤولية: هذا التطبيق أداة إدارة وتثبيت ملفات PKG فقط، وغير مسؤول عن الروابط أو المصادر الخارجية.</div>
@@ -376,7 +380,7 @@ async function sendPkg(){
   if(!url){toast('أدخل رابط PKG صحيح أولاً');return;}
   const r=await fetch('/api/enqueue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,title,headers})});
   const j=await r.json();
-  if(j.ok){toast('تم الإرسال للـ PS4 بنجاح!');document.getElementById('url').value='';document.getElementById('title').value='';refresh();}
+  if(j.ok){toast('تم الإرسال للـ PS4 وبدأ التثبيت المباشر!');document.getElementById('url').value='';document.getElementById('title').value='';refresh();}
   else toast(j.error||'فشل الإرسال');
 }
 async function addSource(){
@@ -393,18 +397,27 @@ async function taskAct(id,action){
   refresh();
 }
 function fmt(b){if(!b)return '0 B';const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<3){b/=1024;i++;}return b.toFixed(i?1:0)+' '+u[i];}
+function stLabel(t){
+  if(t.state==='downloading') return t.stream_mode ? 'تثبيت مباشر (1x)' : 'تحميل';
+  if(t.state==='queued') return 'في الانتظار';
+  if(t.state==='paused') return 'متوقف';
+  if(t.state==='installed') return 'تم التثبيت';
+  if(t.state==='installing') return 'تثبيت';
+  if(t.state==='error') return 'خطأ';
+  return t.state;
+}
 async function refresh(){
   try{
     const r=await fetch('/api/status');const j=await r.json();
     document.getElementById('disk').textContent='المتاح: '+j.free_space;
     const box=document.getElementById('tasks');
-    if(!j.tasks||!j.tasks.length){box.innerHTML='<p class="muted">لا توجد تحميلات حالياً.</p>';return;}
+    if(!j.tasks||!j.tasks.length){box.innerHTML='<p class="muted">لا توجد مهام حالياً.</p>';return;}
     box.innerHTML=j.tasks.map(t=>{
       const pct=Math.round((t.progress||0)*100);
       const spd=t.speed_bps>0?(fmt(t.speed_bps)+'/s'):'';
       return `<div class="task">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <b>${t.title}</b><span class="badge">${t.state} ${pct}%</span>
+          <b>${t.title}</b><span class="badge">${stLabel(t)} ${pct}%</span>
         </div>
         <div class="bar"><div style="width:${pct}%"></div></div>
         <div class="meta"><span>${fmt(t.downloaded_bytes)} / ${t.total_bytes?fmt(t.total_bytes):'...'}</span><span>${spd} ${t.error||''}</span></div>

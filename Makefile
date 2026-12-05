@@ -9,6 +9,7 @@ SRCS := \
 	src/arabic_shaper.cpp \
 	src/config.cpp \
 	src/catalog.cpp \
+	src/stream_proxy.cpp \
 	src/downloader.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp \
@@ -20,6 +21,7 @@ CORE_SRCS := \
 	src/arabic_shaper.cpp \
 	src/config.cpp \
 	src/catalog.cpp \
+	src/stream_proxy.cpp \
 	src/downloader.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp
