@@ -11,6 +11,7 @@ SRCS := \
 	src/catalog.cpp \
 	src/stream_proxy.cpp \
 	src/downloader.cpp \
+	src/lan_share.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp \
 	src/input.cpp \
@@ -23,6 +24,7 @@ CORE_SRCS := \
 	src/catalog.cpp \
 	src/stream_proxy.cpp \
 	src/downloader.cpp \
+	src/lan_share.cpp \
 	src/pkg_installer.cpp \
 	src/web_bridge.cpp
 

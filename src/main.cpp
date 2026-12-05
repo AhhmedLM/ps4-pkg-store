@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "downloader.hpp"
 #include "input.hpp"
+#include "lan_share.hpp"
 #include "pkg_installer.hpp"
 #include "theme.hpp"
 #include "ui.hpp"
@@ -97,20 +98,23 @@ int main(int argc, char* argv[]) {
 
     SDL_RenderSetLogicalSize(renderer, theme::SCREEN_W, theme::SCREEN_H);
 
-    // Load config, catalog, persistent resumable download manager, and LAN Web Bridge
+    // Load config, catalog, persistent resumable download manager, LAN P2P share, and Web Bridge
     AppConfig cfg = config::load();
     CatalogManager catalog(cfg.data_dir);
     DownloadManager dl(cfg);
-    WebBridgeServer bridge(cfg, dl, catalog);
+    LanShareManager lan(cfg, dl);
+    WebBridgeServer bridge(cfg, dl, catalog, lan);
 
     dl.start();
+    lan.start(8082);
     bridge.start(cfg.web_bridge_port);
     catalog.fetch_async(cfg.active_source_url(), cfg.active_source_name());
 
-    AppUI ui(cfg, catalog, dl, bridge);
+    AppUI ui(cfg, catalog, dl, bridge, lan);
     if (!ui.init(renderer, config::resolve_assets_dir())) {
         std::fprintf(stderr, "UI init failed (check assets/fonts/Tajawal-*.ttf)\n");
         bridge.stop();
+        lan.stop();
         dl.stop();
         SDL_DestroyRenderer(renderer);
         SDL_DestroyWindow(window);
@@ -149,20 +153,27 @@ int main(int argc, char* argv[]) {
         SDL_RenderPresent(renderer);
         save_renderer_bmp(renderer, preview_dir + "/03_downloads.bmp");
 
-        // 4. Web Bridge + Live QR tab
+        // 4. LAN Multi-PS4 Share tab
+        ui.set_tab(AppTab::Lan);
+        ui.render(t);
+        SDL_RenderPresent(renderer);
+        save_renderer_bmp(renderer, preview_dir + "/04_lan.bmp");
+
+        // 5. Web Bridge + Live QR tab
         ui.set_tab(AppTab::WebBridge);
         ui.render(t);
         SDL_RenderPresent(renderer);
-        save_renderer_bmp(renderer, preview_dir + "/04_web_bridge.bmp");
+        save_renderer_bmp(renderer, preview_dir + "/05_web_bridge.bmp");
 
-        // 5. Settings + Disclaimer tab
+        // 6. Settings + Disclaimer tab
         ui.set_tab(AppTab::Settings);
         ui.render(t);
         SDL_RenderPresent(renderer);
-        save_renderer_bmp(renderer, preview_dir + "/05_settings.bmp");
+        save_renderer_bmp(renderer, preview_dir + "/06_settings.bmp");
 
         ui.shutdown();
         bridge.stop();
+        lan.stop();
         dl.stop();
         SDL_DestroyRenderer(renderer);
         SDL_DestroyWindow(window);
@@ -197,6 +208,7 @@ int main(int argc, char* argv[]) {
     input.shutdown();
     ui.shutdown();
     bridge.stop();
+    lan.stop();
     dl.stop();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

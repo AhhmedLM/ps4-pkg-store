@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "downloader.hpp"
 #include "input.hpp"
+#include "lan_share.hpp"
 #include "web_bridge.hpp"
 
 #include <SDL2/SDL.h>
@@ -16,14 +17,15 @@
 enum class AppTab {
     Store = 0,
     Downloads = 1,
-    WebBridge = 2,
-    Settings = 3,
-    Count = 4
+    Lan = 2,
+    WebBridge = 3,
+    Settings = 4,
+    Count = 5
 };
 
 class AppUI {
 public:
-    AppUI(AppConfig& cfg, CatalogManager& catalog, DownloadManager& dl, WebBridgeServer& bridge);
+    AppUI(AppConfig& cfg, CatalogManager& catalog, DownloadManager& dl, WebBridgeServer& bridge, LanShareManager& lan);
     ~AppUI();
 
     bool init(SDL_Renderer* renderer, const std::string& assets_dir);
@@ -73,6 +75,7 @@ private:
     void render_bottom_bar();
     void render_store_tab(uint32_t now_ms);
     void render_downloads_tab(uint32_t now_ms);
+    void render_lan_tab(uint32_t now_ms);
     void render_web_bridge_tab(uint32_t now_ms);
     void render_settings_tab(uint32_t now_ms);
     void render_detail_modal(uint32_t now_ms);
@@ -87,6 +90,7 @@ private:
     CatalogManager& catalog_;
     DownloadManager& dl_;
     WebBridgeServer& bridge_;
+    LanShareManager& lan_;
 
     SDL_Renderer* r_ = nullptr;
     SDL_Texture* bg_tex_ = nullptr;
@@ -103,6 +107,15 @@ private:
 
     int dl_sel_ = 0;
     int dl_scroll_ = 0;
+
+    int lan_peer_sel_ = 0;
+    int lan_item_sel_ = 0;
+    int lan_item_scroll_ = 0;
+    int lan_focus_pane_ = 0; // 0 = peers list, 1 = library items
+    std::string lan_active_peer_ip_;
+    int lan_active_peer_port_ = 8080;
+    std::vector<LanLibraryItem> lan_peer_items_;
+    bool lan_viewing_peer_ = false;
 
     int settings_sel_ = 0;
 

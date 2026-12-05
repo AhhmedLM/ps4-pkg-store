@@ -500,6 +500,27 @@ std::string StreamProxy::register_stream(
     return base + "/manifest/" + id + ".json";
 }
 
+std::string StreamProxy::register_local_file(
+    const std::string& id,
+    const std::string& file_path,
+    const std::string& filename,
+    uint64_t file_size
+) {
+    StreamEntry entry;
+    entry.id = id;
+    entry.local_file_path = file_path;
+    entry.filename = sanitize_filename(filename, id);
+    entry.package_size = file_size;
+    entry.via_proxy = false;
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        entries_[id] = std::move(entry);
+    }
+
+    return base_url() + "/local-pkg/" + id + ".pkg";
+}
+
 void StreamProxy::unregister_stream(const std::string& id) {
     std::lock_guard<std::mutex> lk(mtx_);
     entries_.erase(id);
@@ -596,7 +617,47 @@ void StreamProxy::handle_client(int client_fd) {
         return;
     }
 
-    // 2. Zero-disk PKG Stream: /stream/<id>.pkg (or /stream/<id>)
+    // 2. Local PS4 PKG LAN Share: /local-pkg/<id>.pkg
+    constexpr const char* kLocalPrefix = "/local-pkg/";
+    if (path.rfind(kLocalPrefix, 0) == 0 && path.size() > 11) {
+        std::string id = path.substr(11);
+        if (id.size() > 4 && to_lower_ascii(id.substr(id.size() - 4)) == ".pkg") {
+            id = id.substr(0, id.size() - 4);
+        }
+
+        StreamEntry entry_copy;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = entries_.find(id);
+            if (it != entries_.end() && !it->second.local_file_path.empty()) {
+                it->second.active_connections++;
+                entry_copy = it->second;
+                found = true;
+            }
+        }
+        if (!found) {
+            send_simple_response(client_fd, 404, "Not Found", "text/plain", "Local PKG not found", is_head);
+            return;
+        }
+
+        std::string range_hdr;
+        auto rit = headers.find("range");
+        if (rit != headers.end()) range_hdr = rit->second;
+
+        serve_local_file(client_fd, method, entry_copy, range_hdr);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = entries_.find(id);
+            if (it != entries_.end() && it->second.active_connections > 0) {
+                it->second.active_connections--;
+            }
+        }
+        return;
+    }
+
+    // 3. Zero-disk PKG Stream: /stream/<id>.pkg (or /stream/<id>)
     constexpr const char* kStreamPrefix = "/stream/";
     if (path.rfind(kStreamPrefix, 0) == 0 && path.size() > 8) {
         std::string id = path.substr(8);
@@ -767,4 +828,110 @@ void StreamProxy::serve_stream(
 
     if (hdr_list) curl_slist_free_all(hdr_list);
     curl_easy_cleanup(curl);
+}
+
+void StreamProxy::serve_local_file(
+    int client_fd,
+    const std::string& method,
+    const StreamEntry& entry,
+    const std::string& range_header
+) {
+    FILE* fp = std::fopen(entry.local_file_path.c_str(), "rb");
+    if (!fp) {
+        send_simple_response(client_fd, 404, "Not Found", "text/plain", "File unavailable", method == "HEAD");
+        return;
+    }
+
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        send_simple_response(client_fd, 500, "Internal Error", "text/plain", "Seek failed", method == "HEAD");
+        return;
+    }
+    off_t fsz_off = ftello(fp);
+    if (fsz_off <= 0) {
+        std::fclose(fp);
+        send_simple_response(client_fd, 404, "Not Found", "text/plain", "Empty file", method == "HEAD");
+        return;
+    }
+    uint64_t total_size = static_cast<uint64_t>(fsz_off);
+
+    uint64_t start = 0;
+    uint64_t end = total_size - 1;
+    bool is_range = false;
+    bool has_end = false;
+    if (!range_header.empty()) {
+        if (!parse_byte_range(range_header, total_size, start, end, has_end)) {
+            std::fclose(fp);
+            send_simple_response(client_fd, 416, "Range Not Satisfiable", "text/plain", "Invalid Range", method == "HEAD");
+            return;
+        }
+        is_range = true;
+    }
+
+    uint64_t send_len = (end >= start) ? (end - start + 1) : 0;
+
+    std::ostringstream oss;
+    if (is_range) {
+        oss << "HTTP/1.1 206 Partial Content\r\n"
+            << "Content-Range: bytes " << start << "-" << end << "/" << total_size << "\r\n";
+    } else {
+        oss << "HTTP/1.1 200 OK\r\n";
+    }
+    oss << "Content-Length: " << send_len << "\r\n"
+        << "Accept-Ranges: bytes\r\n"
+        << "Content-Type: application/octet-stream\r\n"
+        << "Content-Disposition: attachment; filename=\"" << entry.filename << "\"\r\n"
+        << "Connection: close\r\n\r\n";
+
+    std::string hdr = oss.str();
+    if (!send_all(client_fd, hdr.data(), hdr.size()) || method == "HEAD") {
+        std::fclose(fp);
+        return;
+    }
+
+    if (fseeko(fp, static_cast<off_t>(start), SEEK_SET) != 0) {
+        std::fclose(fp);
+        return;
+    }
+
+    char buf[65536];
+    uint64_t remaining = send_len;
+    uint64_t window = 0;
+    auto last_tick = std::chrono::steady_clock::now();
+
+    while (running_.load() && remaining > 0) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
+        size_t rd = std::fread(buf, 1, chunk, fp);
+        if (rd == 0) break;
+        if (!send_all(client_fd, buf, rd)) break;
+        remaining -= rd;
+        window += rd;
+
+        auto now = std::chrono::steady_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick).count();
+        if (ms >= 250) {
+            double inst = static_cast<double>(window) / (ms / 1000.0);
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                auto it = entries_.find(entry.id);
+                if (it != entries_.end()) {
+                    it->second.bytes_streamed += window;
+                    it->second.speed_bps = (it->second.speed_bps > 0.0)
+                        ? (it->second.speed_bps * 0.65 + inst * 0.35)
+                        : inst;
+                }
+            }
+            window = 0;
+            last_tick = now;
+        }
+    }
+
+    if (window > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(entry.id);
+        if (it != entries_.end()) {
+            it->second.bytes_streamed += window;
+        }
+    }
+    std::fclose(fp);
 }

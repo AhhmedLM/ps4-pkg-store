@@ -49,8 +49,8 @@ SDL_Color category_tint(const std::string& cat) {
 
 } // namespace
 
-AppUI::AppUI(AppConfig& cfg, CatalogManager& catalog, DownloadManager& dl, WebBridgeServer& bridge)
-    : cfg_(cfg), catalog_(catalog), dl_(dl), bridge_(bridge) {}
+AppUI::AppUI(AppConfig& cfg, CatalogManager& catalog, DownloadManager& dl, WebBridgeServer& bridge, LanShareManager& lan)
+    : cfg_(cfg), catalog_(catalog), dl_(dl), bridge_(bridge), lan_(lan) {}
 
 AppUI::~AppUI() {
     shutdown();
@@ -374,6 +374,22 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
             tab_ = AppTab::Downloads;
             dl_sel_ = 0;
             dl_scroll_ = 0;
+        } else if (act == InputAction::Square) {
+            std::string title = modal_item_.display_title(cfg_.is_arabic());
+            dl_.enqueue(title, modal_item_.pkg_url, modal_item_.title_id, modal_item_.size_bytes);
+            int total = 0;
+            int ok = lan_.push_to_all_peers(title, modal_item_.pkg_url, modal_item_.title_id, modal_item_.size_bytes, {}, &total);
+            modal_open_ = false;
+            tab_ = AppTab::Downloads;
+            dl_sel_ = 0;
+            dl_scroll_ = 0;
+            if (total > 0) {
+                show_toast(cfg_.is_arabic()
+                    ? ("تم الإرسال لهذا الجهاز + " + std::to_string(ok) + "/" + std::to_string(total) + " أجهزة PS4")
+                    : ("Sent to this PS4 + " + std::to_string(ok) + "/" + std::to_string(total) + " peers"), now_ms);
+            } else {
+                show_toast(tr("بدأ التثبيت هنا (لا توجد أجهزة PS4 أخرى مكتشفة)", "Started here (no other PS4 peers found)"), now_ms);
+            }
         }
         return;
     }
@@ -449,6 +465,81 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
             if (dl_sel_ < dl_scroll_) dl_scroll_ = dl_sel_;
             if (dl_sel_ >= dl_scroll_ + 5) dl_scroll_ = dl_sel_ - 4;
         }
+    } else if (tab_ == AppTab::Lan) {
+        auto peers = lan_.peers_snapshot();
+        auto items = lan_viewing_peer_ ? lan_peer_items_ : lan_.local_library_snapshot();
+        const int pn = static_cast<int>(peers.size());
+        const int in = static_cast<int>(items.size());
+        if (lan_peer_sel_ >= pn) lan_peer_sel_ = std::max(0, pn - 1);
+        if (lan_item_sel_ >= in) lan_item_sel_ = std::max(0, in - 1);
+
+        if (act == InputAction::Triangle) {
+            lan_.send_discovery_probe();
+            if (lan_viewing_peer_ && !lan_active_peer_ip_.empty()) {
+                std::string err;
+                lan_peer_items_ = lan_.fetch_peer_library(lan_active_peer_ip_, lan_active_peer_port_, &err);
+            }
+            show_toast(tr("جاري البحث عن أجهزة PS4 على الشبكة...", "Scanning LAN for PS4 consoles..."), now_ms);
+        } else if (act == InputAction::Right || act == InputAction::Left) {
+            lan_focus_pane_ = (lan_focus_pane_ == 0) ? 1 : 0;
+        } else if (act == InputAction::Circle && lan_viewing_peer_) {
+            lan_viewing_peer_ = false;
+            lan_focus_pane_ = 0;
+            lan_item_sel_ = 0;
+            lan_item_scroll_ = 0;
+        } else if (lan_focus_pane_ == 0) {
+            if (act == InputAction::Down && lan_peer_sel_ + 1 < pn) lan_peer_sel_++;
+            else if (act == InputAction::Up && lan_peer_sel_ > 0) lan_peer_sel_--;
+            else if (act == InputAction::Cross && pn > 0) {
+                std::string err;
+                lan_active_peer_ip_ = peers[lan_peer_sel_].ip;
+                lan_active_peer_port_ = peers[lan_peer_sel_].port;
+                lan_peer_items_ = lan_.fetch_peer_library(lan_active_peer_ip_, lan_active_peer_port_, &err);
+                lan_viewing_peer_ = true;
+                lan_focus_pane_ = 1;
+                lan_item_sel_ = 0;
+                lan_item_scroll_ = 0;
+                if (!err.empty()) {
+                    show_toast(tr("تعذر قراءة مكتبة الجهاز: ", "Peer error: ") + err, now_ms);
+                } else {
+                    show_toast(tr("تم فتح مكتبة: ", "Opened library: ") + lan_active_peer_ip_, now_ms);
+                }
+            }
+        } else {
+            if (act == InputAction::Down && lan_item_sel_ + 1 < in) lan_item_sel_++;
+            else if (act == InputAction::Up && lan_item_sel_ > 0) lan_item_sel_--;
+            else if (act == InputAction::Cross && in > 0) {
+                const auto& it = items[lan_item_sel_];
+                if (lan_viewing_peer_) {
+                    // Pull from peer PS4 and stream-install directly on this PS4!
+                    dl_.enqueue(it.title, it.pkg_url, it.title_id, it.size_bytes);
+                    tab_ = AppTab::Downloads;
+                    dl_sel_ = 0;
+                    dl_scroll_ = 0;
+                    show_toast(tr("بدأ النقل والتثبيت المباشر من الجهاز الآخر!", "Pulling & stream-installing from peer PS4!"), now_ms);
+                } else {
+                    // Local item: push to all discovered peers
+                    int total = 0;
+                    int ok = lan_.push_to_all_peers(it.title, it.pkg_url, it.title_id, it.size_bytes, {}, &total);
+                    show_toast(total > 0
+                        ? (cfg_.is_arabic()
+                            ? ("تم إرسال اللعبة إلى " + std::to_string(ok) + "/" + std::to_string(total) + " أجهزة PS4")
+                            : ("Sent game to " + std::to_string(ok) + "/" + std::to_string(total) + " PS4 peers"))
+                        : tr("لا توجد أجهزة PS4 أخرى مكتشفة حالياً", "No other PS4 peers discovered yet"), now_ms);
+                }
+            } else if (act == InputAction::Square && in > 0 && !lan_viewing_peer_) {
+                const auto& it = items[lan_item_sel_];
+                int total = 0;
+                int ok = lan_.push_to_all_peers(it.title, it.pkg_url, it.title_id, it.size_bytes, {}, &total);
+                show_toast(total > 0
+                    ? (cfg_.is_arabic()
+                        ? ("تم إرسال اللعبة إلى " + std::to_string(ok) + "/" + std::to_string(total) + " أجهزة PS4")
+                        : ("Sent game to " + std::to_string(ok) + "/" + std::to_string(total) + " PS4 peers"))
+                    : tr("لا توجد أجهزة PS4 أخرى مكتشفة حالياً", "No other PS4 peers discovered yet"), now_ms);
+            }
+            if (lan_item_sel_ < lan_item_scroll_) lan_item_scroll_ = lan_item_sel_;
+            if (lan_item_sel_ >= lan_item_scroll_ + 5) lan_item_scroll_ = lan_item_sel_ - 4;
+        }
     } else if (tab_ == AppTab::WebBridge) {
         if (act == InputAction::Triangle) {
             cached_ip_ = pkg_installer::get_local_ip();
@@ -520,6 +611,7 @@ void AppUI::render(uint32_t now_ms) {
     switch (tab_) {
         case AppTab::Store:     render_store_tab(now_ms); break;
         case AppTab::Downloads: render_downloads_tab(now_ms); break;
+        case AppTab::Lan:       render_lan_tab(now_ms); break;
         case AppTab::WebBridge: render_web_bridge_tab(now_ms); break;
         case AppTab::Settings:  render_settings_tab(now_ms); break;
         default: break;
@@ -551,34 +643,36 @@ void AppUI::render_top_bar(uint32_t) {
     draw_text(F_LG, "PS4 PKG STORE", bx + 78, by + 16, theme::TEXT_PRIMARY, 0);
     draw_text(F_XS, "MATTE DIRECT", bx + 78, by + 48, theme::ACCENT, 0);
 
-    // Center: [L1]  Store | Downloads | Web Bridge | Settings  [R1]
-    const char* tab_ar[4] = { "المعرض", "التحميلات", "جسر الجوال", "الإعدادات" };
-    const char* tab_en[4] = { "Store", "Downloads", "Web Bridge", "Settings" };
+    // Center: [L1]  Store | Downloads | LAN | Web Bridge | Settings  [R1]
+    const char* tab_ar[5] = { "المعرض", "التحميلات", "الشبكة", "جسر الجوال", "الإعدادات" };
+    const char* tab_en[5] = { "Store", "Downloads", "LAN Share", "Web Bridge", "Settings" };
 
-    const int tab_w = 186;
-    const int tab_gap = 12;
-    const int strip_w = 4 * tab_w + 3 * tab_gap;
-    const int strip_x = bx + (bw - strip_w) / 2 - 20;
+    const int tab_w = 154;
+    const int tab_gap = 10;
+    const int strip_w = 5 * tab_w + 4 * tab_gap;
+    const int strip_x = bx + (bw - strip_w) / 2 - 10;
     const int tab_y = by + 15;
     const int tab_h = 52;
 
     // L1 Shoulder Bumper Pill
-    draw_pill(strip_x - 68, by + 23, 54, 36, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_XS, "L1", theme::TEXT_SECONDARY);
+    draw_pill(strip_x - 66, by + 23, 52, 36, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_XS, "L1", theme::TEXT_SECONDARY);
 
     int active_dls = dl_.active_count();
-    for (int i = 0; i < 4; ++i) {
+    int peer_cnt = static_cast<int>(lan_.peers_snapshot().size());
+    for (int i = 0; i < 5; ++i) {
         int tx = strip_x + i * (tab_w + tab_gap);
         bool active = (static_cast<int>(tab_) == i);
         std::string label = cfg_.is_arabic() ? tab_ar[i] : tab_en[i];
         if (i == 1 && active_dls > 0) {
             label += " (" + std::to_string(active_dls) + ")";
+        } else if (i == 2 && peer_cnt > 0) {
+            label += " (" + std::to_string(peer_cnt) + ")";
         }
         if (active) {
             draw_rounded_box(tx, tab_y, tab_w, tab_h, 14, {22, 46, 34, 240});
             draw_rounded_border(tx, tab_y, tab_w, tab_h, 14, theme::ACCENT, 2);
             draw_text(F_MD, label, tx + tab_w / 2, tab_y + 11, theme::TEXT_PRIMARY, 1);
-            // Crisp emerald bottom indicator bar
-            draw_rounded_box(tx + 36, tab_y + tab_h - 5, tab_w - 72, 4, 2, theme::ACCENT);
+            draw_rounded_box(tx + 30, tab_y + tab_h - 5, tab_w - 60, 4, 2, theme::ACCENT);
         } else {
             draw_rounded_box(tx, tab_y, tab_w, tab_h, 14, theme::SURFACE_ELEVATED);
             draw_text(F_SM, label, tx + tab_w / 2, tab_y + 13, theme::TEXT_MUTED, 1);
@@ -586,7 +680,7 @@ void AppUI::render_top_bar(uint32_t) {
     }
 
     // R1 Shoulder Bumper Pill
-    draw_pill(strip_x + strip_w + 14, by + 23, 54, 36, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_XS, "R1", theme::TEXT_SECONDARY);
+    draw_pill(strip_x + strip_w + 14, by + 23, 52, 36, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_XS, "R1", theme::TEXT_SECONDARY);
 
     // Right: Free Space & LAN IP Capsule
     int rx = bx + bw - 22;
@@ -625,6 +719,12 @@ void AppUI::render_bottom_bar() {
         add_hint(theme::BTN_SQUARE,   "[]", tr("حذف المهمة", "Remove"));
         draw_pill(x, cy - 15, 92, 30, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_XS, "OPTIONS", theme::TEXT_SECONDARY);
         draw_text(F_XS, tr("إيقاف / استئناف الكل", "Pause / Resume All"), x + 102, cy - 11, theme::TEXT_SECONDARY, 0);
+    } else if (tab_ == AppTab::Lan) {
+        add_hint(theme::BTN_CROSS,    "X", lan_viewing_peer_ ? tr("تثبيت من الجهاز الآخر", "Install From Peer") : tr("فتح / إرسال لكل الأجهزة", "Open / Push All"));
+        add_hint(theme::BTN_TRIANGLE, "^", tr("بحث عن أجهزة PS4", "Scan LAN PS4s"));
+        if (lan_viewing_peer_) {
+            add_hint(theme::BTN_CIRCLE, "O", tr("العودة لمكتبتي", "Back to Local"));
+        }
     } else if (tab_ == AppTab::WebBridge) {
         add_hint(theme::BTN_TRIANGLE, "^", tr("تحديث عنوان IP", "Refresh LAN IP"));
     } else if (tab_ == AppTab::Settings) {
@@ -886,6 +986,116 @@ void AppUI::render_downloads_tab(uint32_t) {
         }
         draw_text_clipped(F_XS, right_meta, bar_x + bar_w, ry + 88, 620,
                           t.state == TaskState::Error ? theme::DANGER : theme::ACCENT_BRIGHT, 2);
+    }
+}
+
+void AppUI::render_lan_tab(uint32_t) {
+    const int x0 = theme::SAFE_X;
+    const int y0 = theme::CONTENT_TOP;
+    const int w0 = theme::CONTENT_W;
+    const int h0 = theme::CONTENT_H;
+
+    const int left_w = 540;
+    const int gap = 24;
+    const int right_x = x0 + left_w + gap;
+    const int right_w = w0 - left_w - gap;
+    bool ar = cfg_.is_arabic();
+
+    auto peers = lan_.peers_snapshot();
+    auto items = lan_viewing_peer_ ? lan_peer_items_ : lan_.local_library_snapshot();
+
+    // Left Panel: Discovered PS4 Consoles on LAN
+    draw_rounded_box(x0, y0, left_w, h0, 20, theme::SURFACE_BASE);
+    draw_rounded_border(x0, y0, left_w, h0, 20, lan_focus_pane_ == 0 ? theme::ACCENT : theme::BORDER_SUBTLE, lan_focus_pane_ == 0 ? 2 : 1);
+
+    draw_text(F_LG, tr("أجهزة PS4 على الشبكة", "PS4 Consoles on LAN"), x0 + left_w / 2, y0 + 26, theme::TEXT_PRIMARY, 1);
+    std::string my_share = tr("جهازك يشارك: ", "Sharing locally: ") + std::to_string(lan_.local_library_snapshot().size()) +
+                           tr(" حزمة", " pkg(s)");
+    draw_pill(x0 + 36, y0 + 74, left_w - 72, 36, {16, 46, 30, 230}, theme::ACCENT_DIM, F_XS, my_share, theme::ACCENT_BRIGHT);
+
+    if (peers.empty()) {
+        draw_cube_logo(x0 + left_w / 2, y0 + 240, 38);
+        draw_text(F_MD, tr("لم يتم اكتشاف أجهزة أخرى بعد", "No other PS4 consoles found"),
+                  x0 + left_w / 2, y0 + 310, theme::TEXT_SECONDARY, 1);
+        draw_text(F_XS, tr("افتح PS4 PKG Store على الجهاز الثاني", "Open PS4 PKG Store on the 2nd PS4"),
+                  x0 + left_w / 2, y0 + 356, theme::TEXT_MUTED, 1);
+        draw_text(F_XS, tr("أو أضف عنوان IP يدوياً من جسر الجوال", "or add its IP manually via Web Bridge"),
+                  x0 + left_w / 2, y0 + 388, theme::TEXT_MUTED, 1);
+        draw_pill(x0 + 68, y0 + 450, left_w - 136, 42, theme::SURFACE_ELEVATED, theme::ACCENT_DIM, F_XS,
+                  tr("[△]  بحث الآن عن الأجهزة", "[△]  Scan LAN Now"), theme::ACCENT);
+    } else {
+        if (lan_peer_sel_ >= static_cast<int>(peers.size())) lan_peer_sel_ = static_cast<int>(peers.size()) - 1;
+        int py = y0 + 130;
+        const int ph = 104;
+        for (int i = 0; i < static_cast<int>(peers.size()) && i < 5; ++i) {
+            const auto& p = peers[i];
+            bool focused = (lan_focus_pane_ == 0 && i == lan_peer_sel_);
+            bool active_peer = (lan_viewing_peer_ && lan_active_peer_ip_ == p.ip);
+            int ry = py + i * (ph + 12);
+
+            draw_rounded_box(x0 + 20, ry, left_w - 40, ph, 14, focused ? theme::SURFACE_HOVER : theme::SURFACE_ELEVATED);
+            draw_rounded_border(x0 + 20, ry, left_w - 40, ph, 14,
+                                focused ? theme::ACCENT : (active_peer ? theme::ACCENT_DIM : theme::BORDER_DIM),
+                                focused ? 2 : 1);
+
+            draw_text_clipped(F_MD, p.name, x0 + 38, ry + 16, left_w - 190, theme::TEXT_PRIMARY, 0);
+            std::string cnt_str = std::to_string(p.shared_count) + tr(" حزمة", " PKG");
+            draw_pill(x0 + left_w - 148, ry + 14, 110, 32, {18, 48, 32, 230}, theme::ACCENT_DIM, F_XS, cnt_str, theme::ACCENT_BRIGHT);
+
+            std::string sub = p.ip + ":" + std::to_string(p.port);
+            if (!p.free_space.empty()) sub += "  •  " + p.free_space;
+            draw_text(F_XS, sub, x0 + 38, ry + 58, theme::TEXT_MUTED, 0);
+        }
+    }
+
+    // Right Panel: Peer Library (when opened) OR This PS4's Shared Library
+    draw_rounded_box(right_x, y0, right_w, h0, 20, theme::SURFACE_BASE);
+    draw_rounded_border(right_x, y0, right_w, h0, 20, lan_focus_pane_ == 1 ? theme::ACCENT : theme::BORDER_SUBTLE, lan_focus_pane_ == 1 ? 2 : 1);
+
+    std::string rtitle = lan_viewing_peer_
+        ? (tr("مكتبة الجهاز: ", "Peer Library: ") + lan_active_peer_ip_)
+        : tr("الألعاب والحزم المتوفرة على جهازك للمشاركة", "Your PS4 Shared Library (Push to All)");
+    draw_text_clipped(F_LG, rtitle, ar ? (right_x + right_w - 30) : (right_x + 30), y0 + 24, right_w - 280, theme::TEXT_PRIMARY, ar ? 2 : 0);
+
+    std::string mode_pill = lan_viewing_peer_
+        ? tr("اضغط × للتثبيت المباشر", "Press X to Stream-Install")
+        : tr("اضغط × للإرسال لكل الأجهزة", "Press X to Push to All");
+    draw_pill(ar ? (right_x + 24) : (right_x + right_w - 246), y0 + 22, 222, 36, {18, 48, 32, 230}, theme::ACCENT_DIM, F_XS, mode_pill, theme::ACCENT_BRIGHT);
+
+    const int list_y = y0 + 82;
+    if (items.empty()) {
+        draw_text(F_MD, lan_viewing_peer_
+                  ? tr("لا توجد حزم مشاركة على هذا الجهاز", "No shared PKGs found on this peer")
+                  : tr("لا توجد حزم محلية أو مهام مشاركة حالياً", "No local PKGs or active URLs to share yet"),
+                  right_x + right_w / 2, list_y + 210, theme::TEXT_MUTED, 1);
+        draw_text(F_XS, tr("أي لعبة محملة أو مثبّتة أو مرسلة في الطابور تظهر هنا تلقائياً",
+                           "Downloaded, installed, or queued PKGs appear here automatically for LAN transfer"),
+                  right_x + right_w / 2, list_y + 260, theme::TEXT_MUTED, 1);
+        return;
+    }
+
+    if (lan_item_sel_ >= static_cast<int>(items.size())) lan_item_sel_ = static_cast<int>(items.size()) - 1;
+    const int row_h = 104;
+    const int row_gap = 12;
+    const int visible = 5;
+
+    for (int i = 0; i < visible; ++i) {
+        int idx = lan_item_scroll_ + i;
+        if (idx >= static_cast<int>(items.size())) break;
+        const auto& it = items[idx];
+        bool focused = (lan_focus_pane_ == 1 && idx == lan_item_sel_);
+        int ry = list_y + i * (row_h + row_gap);
+
+        draw_rounded_box(right_x + 24, ry, right_w - 48, row_h, 14, focused ? theme::SURFACE_HOVER : theme::SURFACE_ELEVATED);
+        draw_rounded_border(right_x + 24, ry, right_w - 48, row_h, 14, focused ? theme::ACCENT : theme::BORDER_DIM, focused ? 2 : 1);
+
+        draw_text_clipped(F_MD, it.title, ar ? (right_x + right_w - 44) : (right_x + 44), ry + 16, right_w - 280, theme::TEXT_PRIMARY, ar ? 2 : 0);
+        std::string sz_str = it.size_bytes > 0 ? config::format_bytes(it.size_bytes) : it.pkg_type;
+        draw_pill(ar ? (right_x + 42) : (right_x + right_w - 190), ry + 14, 148, 32, {10, 26, 18, 220}, theme::ACCENT_DIM, F_XS, sz_str, theme::ACCENT_BRIGHT);
+
+        std::string meta = (it.title_id.empty() ? "PKG" : it.title_id) + "  •  " + it.pkg_type +
+                           (it.is_local_file ? tr("  •  نقل مباشر عبر الشبكة المحلية", "  •  Direct LAN Transfer") : tr("  •  رابط مباشر", "  •  Direct URL"));
+        draw_text_clipped(F_XS, meta, ar ? (right_x + right_w - 44) : (right_x + 44), ry + 58, right_w - 120, theme::TEXT_MUTED, ar ? 2 : 0);
     }
 }
 
@@ -1162,9 +1372,11 @@ void AppUI::render_detail_modal(uint32_t) {
 
     // Action Buttons
     const int btn_y = my + mh - 92;
-    draw_pill(mx + mw / 2 - 320, btn_y, 340, 56, theme::ACCENT, theme::ACCENT_BRIGHT, F_MD,
-              tr("[X]  تثبيت مباشر الآن", "[X]  Stream-Install Now"), theme::TEXT_ON_ACCENT);
-    draw_pill(mx + mw / 2 + 46, btn_y, 260, 56, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_MD,
+    draw_pill(mx + 44, btn_y, 286, 56, theme::ACCENT, theme::ACCENT_BRIGHT, F_MD,
+              tr("[X]  تثبيت مباشر الآن", "[X]  Stream-Install"), theme::TEXT_ON_ACCENT);
+    draw_pill(mx + 348, btn_y, 310, 56, {18, 46, 32, 240}, theme::ACCENT, F_MD,
+              tr("[□]  إرسال لكل الأجهزة", "[□]  Push All PS4s"), theme::ACCENT_BRIGHT);
+    draw_pill(mx + 676, btn_y, 240, 56, theme::SURFACE_ELEVATED, theme::BORDER_SUBTLE, F_MD,
               tr("[O]  رجوع", "[O]  Back"), theme::TEXT_SECONDARY);
 }
 

@@ -17,6 +17,7 @@ struct StreamStats {
 struct StreamEntry {
     std::string id;
     std::string upstream_url;
+    std::string local_file_path;
     std::string filename;
     uint64_t package_size = 0;
     std::map<std::string, std::string> custom_headers;
@@ -60,6 +61,14 @@ public:
         bool* out_via_proxy = nullptr
     );
 
+    // Registers a local .pkg file on this PS4 for PS4-to-PS4 LAN transfer (/local-pkg/<id>.pkg).
+    std::string register_local_file(
+        const std::string& id,
+        const std::string& file_path,
+        const std::string& filename,
+        uint64_t file_size
+    );
+
     void unregister_stream(const std::string& id);
     bool has_stream(const std::string& id) const;
     bool is_proxied(const std::string& id) const;
@@ -69,6 +78,12 @@ private:
     void accept_loop();
     void handle_client(int client_fd);
     void serve_stream(
+        int client_fd,
+        const std::string& method,
+        const StreamEntry& entry,
+        const std::string& range_header
+    );
+    void serve_local_file(
         int client_fd,
         const std::string& method,
         const StreamEntry& entry,

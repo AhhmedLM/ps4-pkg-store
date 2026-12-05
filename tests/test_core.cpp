@@ -2,6 +2,7 @@
 #include "../src/catalog.hpp"
 #include "../src/config.hpp"
 #include "../src/downloader.hpp"
+#include "../src/lan_share.hpp"
 #include "../src/pkg_installer.hpp"
 #include "../src/stream_proxy.hpp"
 #include "../src/web_bridge.hpp"
@@ -400,7 +401,9 @@ int main() {
         CatalogManager cat(cfg.data_dir);
         DownloadManager dl(cfg);
         dl.start();
-        WebBridgeServer bridge(cfg, dl, cat);
+        LanShareManager lan(cfg, dl);
+        lan.start(0);
+        WebBridgeServer bridge(cfg, dl, cat, lan);
         assert(bridge.start(18089));
 
         std::string resp;
@@ -418,8 +421,78 @@ int main() {
         assert(st["stream_proxy_port"].get<int>() >= 18130);
 
         bridge.stop();
+        lan.stop();
         dl.stop();
         std::cout << "[PASS] Embedded LAN Web Bridge HTTP server\n";
+    }
+
+    // 8. Test PS4-to-PS4 LAN Transfer & Multi-Console Push!
+    {
+        // PS4 #1 (Source console with local PKG)
+        AppConfig cfg1 = config::load(test_dir + "/ps4_1");
+        cfg1.web_bridge_port = 18091;
+        cfg1.stream_proxy_port = 18140;
+        CatalogManager cat1(cfg1.data_dir);
+        DownloadManager dl1(cfg1);
+        dl1.start();
+
+        std::string shared_pkg = cfg1.download_dir + "/shared_game.pkg";
+        {
+            std::ofstream ofs(shared_pkg, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(pkg_bytes.data()), pkg_bytes.size());
+        }
+        LanShareManager lan1(cfg1, dl1);
+        lan1.start(0);
+        WebBridgeServer bridge1(cfg1, dl1, cat1, lan1);
+        assert(bridge1.start(cfg1.web_bridge_port));
+
+        // PS4 #2 (Target console pulling over LAN from PS4 #1)
+        AppConfig cfg2 = config::load(test_dir + "/ps4_2");
+        cfg2.web_bridge_port = 18092;
+        cfg2.stream_proxy_port = 18150;
+        cfg2.stream_install = true;
+        CatalogManager cat2(cfg2.data_dir);
+        DownloadManager dl2(cfg2);
+        dl2.start();
+        LanShareManager lan2(cfg2, dl2);
+        lan2.start(0);
+        WebBridgeServer bridge2(cfg2, dl2, cat2, lan2);
+        assert(bridge2.start(cfg2.web_bridge_port));
+
+        // PS4 #2 adds PS4 #1 as peer, fetches its library, and stream-installs the local PKG over LAN!
+        assert(lan2.add_manual_peer("127.0.0.1", cfg1.web_bridge_port));
+        auto lib = lan2.fetch_peer_library("127.0.0.1", cfg1.web_bridge_port);
+        assert(!lib.empty());
+        assert(lib[0].size_bytes == pkg_bytes.size());
+        assert(lib[0].is_local_file);
+
+        dl2.enqueue(lib[0].title, lib[0].pkg_url, lib[0].title_id, lib[0].size_bytes);
+        bool ps4_2_installed = false;
+        for (int i = 0; i < 100; ++i) {
+            auto snap = dl2.tasks_snapshot();
+            if (!snap.empty() && snap[0].state == TaskState::Installed) {
+                ps4_2_installed = true;
+                assert(snap[0].downloaded_bytes == pkg_bytes.size());
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        assert(ps4_2_installed);
+        assert(count_files_in_dir(cfg2.download_dir) == 0); // PS4 #2 used 1x space, 0 temp files!
+
+        // Also test Multi-PS4 Push: PS4 #1 pushes to PS4 #2
+        assert(lan1.add_manual_peer("127.0.0.1", cfg2.web_bridge_port));
+        int total_peers = 0;
+        int pushed = lan1.push_to_all_peers("Pushed LAN Game", lib[0].pkg_url, lib[0].title_id, lib[0].size_bytes, {}, &total_peers);
+        assert(total_peers == 1 && pushed == 1);
+
+        bridge2.stop();
+        lan2.stop();
+        dl2.stop();
+        bridge1.stop();
+        lan1.stop();
+        dl1.stop();
+        std::cout << "[PASS] PS4-to-PS4 LAN transfer & Multi-Console push (1x storage, 0 temp files on receiver!)\n";
     }
 
     pkg_installer::shutdown();

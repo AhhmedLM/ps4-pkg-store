@@ -77,6 +77,7 @@ public:
 
     int stream_proxy_port() const { return stream_proxy_.port(); }
     bool is_stream_proxy_running() const { return stream_proxy_.is_running(); }
+    StreamProxy& stream_proxy() { return stream_proxy_; }
 
     // Enqueues a new PKG URL for direct stream-install (or legacy disk download if stream_install is disabled).
     std::string enqueue(
