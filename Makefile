@@ -80,8 +80,10 @@ PS4_LIBS := \
 	-lSceNet -lSceNetCtl -lScePigletv2VSH \
 	-lm -lpthread -lc++ -lc++abi -lc -lclang_rt.builtins-x86_64 -lkernel -lSceLibcInternal
 
-PS4_LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
-	$(PS4_LIBS) $(TOOLCHAIN)/lib/crt1.o
+PS4_AUTHINFO := 000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+PS4_LDFLAGS := -m elf_x86_64 -pie --eh-frame-hdr --script $(TOOLCHAIN)/link.x \
+	-L$(TOOLCHAIN)/lib -L$(TOOLCHAIN)/usr/lib
 
 $(PS4_OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -91,8 +93,13 @@ ps4: $(PS4_STAGE)/eboot.bin
 
 $(PS4_STAGE)/eboot.bin: $(PS4_OBJS)
 	@mkdir -p $(PS4_STAGE)
-	$(PS4_LD) $(PS4_OBJS) -o $(PS4_STAGE)/app.elf $(PS4_LDFLAGS)
-	$(PS4_FSELF) -in=$(PS4_STAGE)/app.elf -out=$(PS4_STAGE)/app.oelf --eboot "$@" --paid 0x3800000000000011
+	$(PS4_LD) -o $(PS4_STAGE)/app.elf $(PS4_LDFLAGS) \
+		--start-group \
+		$(TOOLCHAIN)/lib/crt1.o $(TOOLCHAIN)/lib/crti.o \
+		$(PS4_OBJS) $(PS4_LIBS) \
+		$(TOOLCHAIN)/lib/crtn.o \
+		--end-group
+	OO_PS4_TOOLCHAIN=$(TOOLCHAIN) $(PS4_FSELF) -in=$(PS4_STAGE)/app.elf -out=$(PS4_STAGE)/app.oelf --eboot "$@" --paid 0x3800000000000035 --authinfo $(PS4_AUTHINFO)
 
 pkg: $(PS4_STAGE)/eboot.bin
 	@mkdir -p $(PS4_STAGE)/sce_sys/about $(PS4_STAGE)/sce_module $(PS4_STAGE)/assets/fonts
@@ -102,15 +109,16 @@ pkg: $(PS4_STAGE)/eboot.bin
 	@cp -f sce_sys/icon0.png $(PS4_STAGE)/sce_sys/icon0.png
 	@cp -f sce_sys/pic1.png $(PS4_STAGE)/sce_sys/pic1.png
 	@cp -f assets/fonts/*.ttf $(PS4_STAGE)/assets/fonts/
-	@rm -f $(PS4_STAGE)/sce_sys/param.sfo
+	@rm -f $(PS4_STAGE)/sce_sys/param.sfo $(PS4_STAGE)/pkg.gp4 $(PS4_STAGE)/*.pkg
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_new $(PS4_STAGE)/sce_sys/param.sfo
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
-	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gde'
+	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo FORMAT --type Utf8 --maxsize 4 --value 'obs'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
-	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
+	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 1020
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
