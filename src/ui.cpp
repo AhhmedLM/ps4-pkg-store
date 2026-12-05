@@ -105,14 +105,17 @@ void AppUI::shutdown() {
 }
 
 void AppUI::create_matte_grain_bg() {
-    // Render 960x540 Matte Grain texture and upscale cleanly to 1920x1080
-    // (4x faster startup on PS4 and produces tactile subtle cinema grain!)
-    const int w = theme::SCREEN_W / 2;
-    const int h = theme::SCREEN_H / 2;
-    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    // Use Power-of-Two (512x256) ARGB8888 texture (exact same pixel format as SDL_ttf)
+    // so PS4 Piglet OpenGL ES 2.0 never hits NPOT/format mismatch white-texture bugs.
+    const int w = 512;
+    const int h = 256;
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!surf) return;
 
+    if (SDL_MUSTLOCK(surf)) SDL_LockSurface(surf);
     auto* px = static_cast<uint32_t*>(surf->pixels);
+    const int stride = surf->pitch / 4;
     const SDL_PixelFormat* fmt = surf->format;
     uint32_t rng = 0x5A17C3E9U;
 
@@ -136,11 +139,17 @@ void AppUI::create_matte_grain_bg() {
             int gv = std::clamp(10 + static_cast<int>(204 * t1 + 36 * t2) + grain, 0, 255);
             int bv = std::clamp(12 + static_cast<int>(113 * t1 + 42 * t2) + grain, 0, 255);
 
-            px[y * w + x] = SDL_MapRGBA(fmt, static_cast<uint8_t>(rv), static_cast<uint8_t>(gv), static_cast<uint8_t>(bv), 255);
+            px[y * stride + x] = SDL_MapRGBA(fmt, static_cast<uint8_t>(rv), static_cast<uint8_t>(gv), static_cast<uint8_t>(bv), 255);
         }
     }
+    if (SDL_MUSTLOCK(surf)) SDL_UnlockSurface(surf);
 
     bg_tex_ = SDL_CreateTextureFromSurface(r_, surf);
+    if (bg_tex_) {
+        SDL_SetTextureBlendMode(bg_tex_, SDL_BLENDMODE_NONE);
+        SDL_SetTextureColorMod(bg_tex_, 255, 255, 255);
+        SDL_SetTextureAlphaMod(bg_tex_, 255);
+    }
     SDL_FreeSurface(surf);
 }
 
@@ -595,13 +604,15 @@ void AppUI::render(uint32_t now_ms) {
     std::string dl_toast = dl_.last_toast();
     if (!dl_toast.empty()) show_toast(dl_toast, now_ms);
 
-    // 1. Matte Grain full-screen background
+    // 1. Always clear framebuffer to dark obsidian first, then draw Matte Grain backdrop
+    SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_NONE);
+    set_color(r_, theme::BG_OBSIDIAN);
+    SDL_RenderClear(r_);
+    SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+
     if (bg_tex_) {
         SDL_Rect full{0, 0, theme::SCREEN_W, theme::SCREEN_H};
         SDL_RenderCopy(r_, bg_tex_, nullptr, &full);
-    } else {
-        set_color(r_, theme::BG_OBSIDIAN);
-        SDL_RenderClear(r_);
     }
 
     // 2. Top Console Navigation Bar (L1 / R1)

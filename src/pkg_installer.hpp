@@ -9,6 +9,8 @@ struct PkgMetadata {
     bool valid = false;
     std::string content_id;       // 36-char e.g. IV0000-APOL00004_00-APOLLO0000000000
     std::string title_id;         // 9-char  e.g. APOL00004
+    std::string title;            // Game/App title from embedded param.sfo (if available)
+    std::string app_ver;          // App version from embedded param.sfo e.g. "01.20"
     uint64_t header_pkg_size = 0; // From PKG header offset 0x430 (big-endian uint64)
     uint64_t actual_file_size = 0;// From local stat() or HTTP Content-Range/Content-Length
     uint32_t content_type = 0x1A; // 0x1A=GD(Game/App), 0x1B=AC(DLC), 0x1C=AL, 0x1E=DP(Patch)

@@ -93,10 +93,14 @@ typedef int32_t (*fn_sceBgftServiceIntDownloadRegisterTaskByStorageEx)(BgftDownl
 typedef int32_t (*fn_sceBgftTaskOp)(BgftTaskId);
 typedef int32_t (*fn_sceBgftDownloadGetProgress)(BgftTaskId, BgftTaskProgress*);
 typedef int32_t (*fn_sceBgftDownloadFindTaskByContentId)(const char*, int32_t, BgftTaskId*);
+typedef int32_t (*fn_sceBgftDownloadReregisterTaskPatch)(BgftTaskId, BgftTaskId*);
 
 typedef int32_t (*fn_sceAppInstUtilInitialize)(void);
 typedef int32_t (*fn_sceAppInstUtilTerminate)(void);
 typedef int32_t (*fn_sceAppInstUtilAppInstallPkg)(const char*, void*);
+typedef int32_t (*fn_sceAppInstUtilAppUnInstall)(const char*);
+typedef int32_t (*fn_sceAppInstUtilAppUnInstallPat)(const char*);
+typedef int32_t (*fn_sceAppInstUtilAppUnInstallAddcont)(const char*, const char*);
 #else
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -105,6 +109,17 @@ typedef int32_t (*fn_sceAppInstUtilAppInstallPkg)(const char*, void*);
 namespace pkg_installer {
 
 namespace {
+
+uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
 
 uint32_t read_be32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) |
@@ -116,6 +131,48 @@ uint32_t read_be32(const uint8_t* p) {
 uint64_t read_be64(const uint8_t* p) {
     return (static_cast<uint64_t>(read_be32(p)) << 32) |
            static_cast<uint64_t>(read_be32(p + 4));
+}
+
+void parse_param_sfo_bytes(const uint8_t* data, size_t len, std::string& out_title, std::string& out_app_ver) {
+    if (!data || len < 0x14) return;
+    if (data[0] != 0x00 || data[1] != 'P' || data[2] != 'S' || data[3] != 'F') return;
+
+    uint32_t key_tbl = read_le32(data + 0x08);
+    uint32_t data_tbl = read_le32(data + 0x0C);
+    uint32_t count = read_le32(data + 0x10);
+    if (key_tbl >= len || data_tbl >= len || count > 256) return;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t ent = 0x14 + static_cast<size_t>(i) * 16;
+        if (ent + 16 > len) break;
+        uint16_t k_off = read_le16(data + ent + 0);
+        uint16_t fmt = read_le16(data + ent + 2);
+        uint32_t v_len = read_le32(data + ent + 4);
+        uint32_t v_off = read_le32(data + ent + 12);
+
+        // UTF-8 string formats in PSF: 0x0204 (null-terminated) or 0x0004 (special)
+        if (fmt != 0x0204 && fmt != 0x0004) continue;
+        size_t k_pos = static_cast<size_t>(key_tbl) + k_off;
+        size_t v_pos = static_cast<size_t>(data_tbl) + v_off;
+        if (k_pos >= len || v_pos >= len || v_len == 0) continue;
+
+        size_t k_end = k_pos;
+        while (k_end < len && data[k_end] != 0) ++k_end;
+        std::string key(reinterpret_cast<const char*>(data + k_pos), k_end - k_pos);
+
+        size_t max_v = std::min<size_t>(v_len, len - v_pos);
+        size_t actual_v = 0;
+        while (actual_v < max_v && data[v_pos + actual_v] != 0) ++actual_v;
+        std::string val(reinterpret_cast<const char*>(data + v_pos), actual_v);
+
+        if (key == "TITLE" && out_title.empty()) {
+            out_title = val;
+        } else if (key == "APP_VER" && out_app_ver.empty()) {
+            out_app_ver = val;
+        } else if (key == "VERSION" && out_app_ver.empty()) {
+            out_app_ver = val;
+        }
+    }
 }
 
 std::string bytes_to_hex(const uint8_t* data, size_t len) {
@@ -221,10 +278,14 @@ fn_sceBgftTaskOp p_bgft_stop = nullptr;
 fn_sceBgftTaskOp p_bgft_unreg = nullptr;
 fn_sceBgftDownloadGetProgress p_bgft_progress = nullptr;
 fn_sceBgftDownloadFindTaskByContentId p_bgft_find = nullptr;
+fn_sceBgftDownloadReregisterTaskPatch p_bgft_rereg_patch = nullptr;
 
 fn_sceAppInstUtilInitialize p_appinst_init = nullptr;
 fn_sceAppInstUtilTerminate p_appinst_term = nullptr;
 fn_sceAppInstUtilAppInstallPkg p_appinst_install = nullptr;
+fn_sceAppInstUtilAppUnInstall p_appinst_uninst = nullptr;
+fn_sceAppInstUtilAppUnInstallPat p_appinst_uninst_pat = nullptr;
+fn_sceAppInstUtilAppUnInstallAddcont p_appinst_uninst_ac = nullptr;
 
 void ensure_installer_modules_loaded() {
     if (g_installer_tried) return;
@@ -241,6 +302,9 @@ void ensure_installer_modules_loaded() {
         sceKernelDlsym(appinst_mod, "sceAppInstUtilInitialize", reinterpret_cast<void**>(&p_appinst_init));
         sceKernelDlsym(appinst_mod, "sceAppInstUtilTerminate", reinterpret_cast<void**>(&p_appinst_term));
         sceKernelDlsym(appinst_mod, "sceAppInstUtilAppInstallPkg", reinterpret_cast<void**>(&p_appinst_install));
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstall", reinterpret_cast<void**>(&p_appinst_uninst));
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallPat", reinterpret_cast<void**>(&p_appinst_uninst_pat));
+        sceKernelDlsym(appinst_mod, "sceAppInstUtilAppUnInstallAddcont", reinterpret_cast<void**>(&p_appinst_uninst_ac));
         if (p_appinst_init && p_appinst_install && p_appinst_init() == 0) {
             g_appinst_ready = true;
         }
@@ -256,6 +320,7 @@ void ensure_installer_modules_loaded() {
         sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadRegisterTask", reinterpret_cast<void**>(&p_bgft_reg_url));
         sceKernelDlsym(bgft_mod, "sceBgftServiceIntDebugDownloadRegisterPkg", reinterpret_cast<void**>(&p_bgft_reg_patch));
         sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", reinterpret_cast<void**>(&p_bgft_reg_storage));
+        sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadReregisterTaskPatch", reinterpret_cast<void**>(&p_bgft_rereg_patch));
 
         sceKernelDlsym(bgft_mod, "sceBgftServiceIntDownloadStartTask", reinterpret_cast<void**>(&p_bgft_start));
         if (!p_bgft_start) {
@@ -646,7 +711,52 @@ PkgMetadata inspect_pkg(const std::string& pkg_path) {
     std::vector<uint8_t> hdr(std::min<size_t>(static_cast<size_t>(fsize), 0x1000));
     ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
     size_t got = static_cast<size_t>(ifs.gcount());
-    return parse_pkg_header(hdr.data(), got, fsize);
+    meta = parse_pkg_header(hdr.data(), got, fsize);
+    if (!meta.valid) return meta;
+
+    // Try extracting TITLE and APP_VER from embedded param.sfo (entry ID 0x1000)
+    if (got >= 0x20) {
+        uint32_t entry_count = read_be32(hdr.data() + 0x10);
+        uint32_t table_off = read_be32(hdr.data() + 0x18);
+        if (entry_count > 0 && entry_count <= 2048 && table_off >= 0x1000 &&
+            static_cast<uint64_t>(table_off) + static_cast<uint64_t>(entry_count) * 0x20ULL <= fsize) {
+            std::vector<uint8_t> tbl(static_cast<size_t>(entry_count) * 0x20);
+            ifs.seekg(static_cast<std::streamoff>(table_off), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(tbl.data()), static_cast<std::streamsize>(tbl.size()));
+            if (static_cast<size_t>(ifs.gcount()) == tbl.size()) {
+                for (uint32_t i = 0; i < entry_count; ++i) {
+                    const uint8_t* e = tbl.data() + static_cast<size_t>(i) * 0x20;
+                    uint32_t eid = read_be32(e + 0x00);
+                    uint32_t eoff = read_be32(e + 0x10);
+                    uint32_t esz = read_be32(e + 0x14);
+                    if (eid == 0x1000 && esz >= 0x14 && esz <= 256 * 1024 &&
+                        static_cast<uint64_t>(eoff) + esz <= fsize) {
+                        std::vector<uint8_t> sfo(esz);
+                        ifs.seekg(static_cast<std::streamoff>(eoff), std::ios::beg);
+                        ifs.read(reinterpret_cast<char*>(sfo.data()), static_cast<std::streamsize>(esz));
+                        if (static_cast<size_t>(ifs.gcount()) == esz) {
+                            parse_param_sfo_bytes(sfo.data(), sfo.size(), meta.title, meta.app_ver);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback on PS4: check /user/appmeta/<TITLE_ID>/param.sfo if embedded SFO wasn't readable
+    if (meta.title.empty() && !meta.title_id.empty()) {
+        std::string meta_sfo = "/user/appmeta/" + meta.title_id + "/param.sfo";
+        std::ifstream sifs(meta_sfo, std::ios::binary);
+        if (sifs.is_open()) {
+            std::vector<uint8_t> buf((std::istreambuf_iterator<char>(sifs)), std::istreambuf_iterator<char>());
+            if (!buf.empty()) {
+                parse_param_sfo_bytes(buf.data(), buf.size(), meta.title, meta.app_ver);
+            }
+        }
+    }
+
+    return meta;
 }
 
 PkgMetadata probe_remote_pkg(
@@ -792,11 +902,36 @@ StreamInstallResult register_and_start_stream(
         return p_bgft_reg_url(&params, &out_id);
     };
 
+    // Clear any stale/duplicate BGFT task for the same Content ID before registering
+    if (p_bgft_find) {
+        BgftTaskId old_tid = -1;
+        if (p_bgft_find(meta.content_id.c_str(), content_type_to_subtype(meta.content_type), &old_tid) == 0 && old_tid >= 0) {
+            if (p_bgft_stop) p_bgft_stop(old_tid);
+            if (p_bgft_unreg) p_bgft_unreg(old_tid);
+        }
+    }
+
     BgftTaskId task_id = -1;
-    int32_t rc = try_register(BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM, task_id);
+    uint32_t base_opts = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM | BGFT_TASK_OPT_FORCE_UPDATE;
+    int32_t rc = try_register(base_opts, task_id);
+
     if (rc == BGFT_ERR_ALREADY_INSTALLED) {
-        // Retry with FORCE_UPDATE so reinstalling/updating homebrew from the store succeeds seamlessly
-        rc = try_register(BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM | BGFT_TASK_OPT_FORCE_UPDATE, task_id);
+        // Seamlessly remove ONLY the conflicting old patch/DLC/app binary (save data is NEVER touched)
+        // so installing a newer version or update never requires manually deleting the old one!
+        if (meta.is_patch && g_appinst_ready && p_appinst_uninst_pat && !meta.title_id.empty()) {
+            p_appinst_uninst_pat(meta.title_id.c_str());
+            rc = try_register(base_opts, task_id);
+        } else if (meta.content_type == 0x1B && g_appinst_ready && p_appinst_uninst_ac &&
+                   meta.content_id.size() >= 36 && !meta.title_id.empty()) {
+            std::string label = meta.content_id.substr(20, 16);
+            p_appinst_uninst_ac(meta.title_id.c_str(), label.c_str());
+            rc = try_register(base_opts, task_id);
+        } else if (!meta.is_patch && g_appinst_ready && p_appinst_uninst &&
+                   !meta.title_id.empty() && meta.title_id != "PKGS00001") {
+            p_appinst_uninst(meta.title_id.c_str());
+            rc = try_register(base_opts, task_id);
+        }
+
         if (rc == BGFT_ERR_ALREADY_INSTALLED) {
             res.ok = true;
             res.already_installed = true;

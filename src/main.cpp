@@ -97,6 +97,9 @@ int main(int argc, char* argv[]) {
     }
 
     SDL_RenderSetLogicalSize(renderer, theme::SCREEN_W, theme::SCREEN_H);
+    SDL_SetRenderDrawColor(renderer, theme::BG_OBSIDIAN.r, theme::BG_OBSIDIAN.g, theme::BG_OBSIDIAN.b, 255);
+    SDL_RenderClear(renderer);
+    SDL_RenderPresent(renderer);
 
     // Load config, catalog, persistent resumable download manager, LAN P2P share, and Web Bridge
     AppConfig cfg = config::load();

@@ -190,7 +190,7 @@ void LanShareManager::scan_local_pkgs() {
         collect_dir(d);
     }
 
-    // Also scan installed PS4 game packages (/user/app/<TITLE_ID>/app.pkg and patches)
+    // Scan installed PS4 games, updates, and DLCs (both internal HDD and external extended storage!)
     auto collect_ps4_installed = [&](const std::string& root_dir, const char* pkg_name) {
         DIR* d = opendir(root_dir.c_str());
         if (!d) return;
@@ -204,8 +204,33 @@ void LanShareManager::scan_local_pkgs() {
         }
         closedir(d);
     };
+    auto collect_ps4_dlc = [&](const std::string& root_dir) {
+        DIR* d = opendir(root_dir.c_str());
+        if (!d) return;
+        while (struct dirent* ent = readdir(d)) {
+            if (ent->d_name[0] == '.') continue;
+            std::string tid_dir = root_dir + "/" + ent->d_name;
+            DIR* sub = opendir(tid_dir.c_str());
+            if (!sub) continue;
+            while (struct dirent* sent = readdir(sub)) {
+                if (sent->d_name[0] == '.') continue;
+                std::string p = tid_dir + "/" + sent->d_name + "/ac.pkg";
+                struct stat st{};
+                if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x100) {
+                    candidate_files.push_back(p);
+                }
+            }
+            closedir(sub);
+        }
+        closedir(d);
+    };
+
     collect_ps4_installed("/user/app", "app.pkg");
     collect_ps4_installed("/user/patch", "patch.pkg");
+    collect_ps4_dlc("/user/addcont");
+    collect_ps4_installed("/mnt/ext0/user/app", "app.pkg");
+    collect_ps4_installed("/mnt/ext0/user/patch", "patch.pkg");
+    collect_ps4_dlc("/mnt/ext0/user/addcont");
 
     std::sort(candidate_files.begin(), candidate_files.end());
     candidate_files.erase(std::unique(candidate_files.begin(), candidate_files.end()), candidate_files.end());
@@ -219,12 +244,29 @@ void LanShareManager::scan_local_pkgs() {
         item.id = make_item_id(path);
         auto slash = path.find_last_of('/');
         std::string fname = (slash != std::string::npos) ? path.substr(slash + 1) : "package.pkg";
-        if (fname == "app.pkg" || fname == "patch.pkg") {
-            item.title = meta.title_id + (meta.is_patch ? " (Update)" : " (Installed)");
+        bool is_installed_pkg = (fname == "app.pkg" || fname == "patch.pkg" || fname == "ac.pkg");
+
+        if (!meta.title.empty()) {
+            item.title = meta.title;
+            if (!meta.app_ver.empty()) {
+                item.title += " (v" + meta.app_ver + ")";
+            }
+            if (fname == "patch.pkg" || meta.is_patch) {
+                item.title += " [Update]";
+            } else if (fname == "ac.pkg" || meta.content_type == 0x1B) {
+                item.title += " [DLC]";
+            } else if (fname == "app.pkg") {
+                item.title += " [Installed]";
+            }
+        } else if (is_installed_pkg) {
+            std::string tag = (fname == "patch.pkg" || meta.is_patch) ? " [Update]"
+                              : ((fname == "ac.pkg" || meta.content_type == 0x1B) ? " [DLC]" : " [Installed]");
+            item.title = meta.title_id + tag;
         } else {
             item.title = fname;
             if (item.title.size() > 4) item.title = item.title.substr(0, item.title.size() - 4);
         }
+
         item.title_id = meta.title_id;
         item.content_id = meta.content_id;
         item.pkg_type = meta.package_type_str;

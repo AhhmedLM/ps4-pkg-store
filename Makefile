@@ -1,5 +1,6 @@
 TITLE       := PS4 PKG Store
 VERSION     := 01.00
+APP_VER     := 01.20
 TITLE_ID    := PKGS00001
 CONTENT_ID  := IV0000-PKGS00001_00-PS4PKGSTORE00001
 PKG_OUT     := PS4_PKG_Store.pkg
@@ -116,7 +117,7 @@ pkg: $(PS4_STAGE)/eboot.bin
 	@rm -f $(PS4_STAGE)/sce_sys/param.sfo $(PS4_STAGE)/pkg.gp4 $(PS4_STAGE)/*.pkg
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_new $(PS4_STAGE)/sce_sys/param.sfo
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
-	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
+	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value '$(APP_VER)'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gde'
 	DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $(PS4_PKGTOOL) sfo_setentry $(PS4_STAGE)/sce_sys/param.sfo FORMAT --type Utf8 --maxsize 4 --value 'obs'
