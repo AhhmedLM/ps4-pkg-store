@@ -1,6 +1,6 @@
 TITLE       := PS4 PKG Store
 VERSION     := 01.00
-APP_VER     := 01.32
+APP_VER     := 01.40
 TITLE_ID    := PKGS00001
 CONTENT_ID  := IV0000-PKGS00001_00-PS4PKGSTORE00001
 PKG_OUT     := PS4_PKG_Store.pkg
@@ -8,6 +8,7 @@ PKG_OUT     := PS4_PKG_Store.pkg
 SRCS := \
 	src/main.cpp \
 	src/arabic_shaper.cpp \
+	src/archive_stream.cpp \
 	src/config.cpp \
 	src/catalog.cpp \
 	src/stream_proxy.cpp \
@@ -22,6 +23,7 @@ SRCS := \
 
 CORE_SRCS := \
 	src/arabic_shaper.cpp \
+	src/archive_stream.cpp \
 	src/config.cpp \
 	src/catalog.cpp \
 	src/stream_proxy.cpp \
@@ -35,8 +37,8 @@ CORE_SRCS := \
 # Host Linux Build (for testing & 1080p visual verification)
 # ---------------------------------------------------------------------------
 HOST_CXX      := g++
-HOST_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Ithird_party $(shell pkg-config --cflags sdl2 SDL2_ttf libcurl 2>/dev/null)
-HOST_LDFLAGS  := $(shell pkg-config --libs sdl2 SDL2_ttf libcurl 2>/dev/null) -lpthread
+HOST_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Ithird_party $(shell pkg-config --cflags sdl2 SDL2_ttf libcurl libarchive 2>/dev/null)
+HOST_LDFLAGS  := $(shell pkg-config --libs sdl2 SDL2_ttf libcurl libarchive 2>/dev/null) -lpthread
 HOST_BIN      := build/ps4-pkg-store-host
 TEST_BIN      := build/test-core
 
@@ -79,7 +81,7 @@ PS4_CXXFLAGS := --target=x86_64-pc-freebsd12-elf -std=c++17 -O2 -fPIC -funwind-t
 
 PS4_LIBS := \
 	-L$(TOOLCHAIN)/lib -L$(TOOLCHAIN)/usr/lib \
-	-lSDL2_ttf -lfreetype -lbz2 -lpng16 -lz \
+	-lSDL2_ttf -lfreetype -larchive -lbz2 -lpng16 -lz \
 	-lSDL2 -lsamplerate \
 	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz \
 	-lSceUserService -lSceAudioOut -lScePad \

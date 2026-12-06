@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-constexpr const char* APP_VERSION_STR = "1.3.2";
+constexpr const char* APP_VERSION_STR = "1.4.0";
 
 struct StoreSource {
     std::string id;

@@ -1,4 +1,5 @@
 #include "stream_proxy.hpp"
+#include "archive_stream.hpp"
 #include "pkg_installer.hpp"
 #include "thread_util.hpp"
 #include "../third_party/json.hpp"
@@ -180,6 +181,7 @@ struct ProxyPipeCtx {
     CURL* curl = nullptr;
 
     bool client_requested_range = false;
+    bool is_subrange_slice = false;
     uint64_t req_start = 0;
     uint64_t req_end = 0;
     bool req_has_end = false;
@@ -233,10 +235,12 @@ size_t proxy_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
         curl_easy_getinfo(ctx->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl);
 
         uint64_t total = ctx->known_total;
-        if (ctx->upstream_total > 0) {
-            total = ctx->upstream_total;
-        } else if (ctx->upstream_http_code == 200 && cl > 0) {
-            total = static_cast<uint64_t>(cl);
+        if (!ctx->is_subrange_slice) {
+            if (ctx->upstream_total > 0) {
+                total = ctx->upstream_total;
+            } else if (ctx->upstream_http_code == 200 && cl > 0) {
+                total = static_cast<uint64_t>(cl);
+            }
         }
 
         std::ostringstream oss;
@@ -502,6 +506,54 @@ std::string StreamProxy::register_stream(
     return base + "/manifest/" + id + ".json";
 }
 
+std::string StreamProxy::register_archive_stream(
+    const std::string& id,
+    const std::string& archive_url,
+    const std::string& entry_name,
+    const std::string& filename,
+    uint64_t uncompressed_size,
+    const std::string& digest_hex,
+    const std::map<std::string, std::string>& headers,
+    bool stored_direct,
+    uint64_t data_offset
+) {
+    std::string base = base_url();
+    std::string piece_url = base + "/stream/" + id + ".pkg";
+    std::string digest = (digest_hex.size() == 64) ? digest_hex : std::string(64, '0');
+
+    json manifest = {
+        {"originalFileSize", uncompressed_size},
+        {"packageDigest", digest},
+        {"numberOfSplitFiles", 1},
+        {"pieces", json::array({{
+            {"url", piece_url},
+            {"fileOffset", 0},
+            {"fileSize", uncompressed_size},
+            {"hashValue", "0000000000000000000000000000000000000000"}
+        }})}
+    };
+
+    StreamEntry entry;
+    entry.id = id;
+    entry.upstream_url = archive_url;
+    entry.filename = sanitize_filename(filename, id);
+    entry.package_size = uncompressed_size;
+    entry.custom_headers = headers;
+    entry.manifest_json = manifest.dump();
+    entry.via_proxy = true;
+    entry.is_archive = true;
+    entry.archive_entry_name = entry_name;
+    entry.archive_stored_direct = stored_direct;
+    entry.archive_data_offset = data_offset;
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        entries_[id] = std::move(entry);
+    }
+
+    return base + "/manifest/" + id + ".json";
+}
+
 std::string StreamProxy::register_local_file(
     const std::string& id,
     const std::string& file_path,
@@ -725,6 +777,12 @@ void StreamProxy::serve_stream(
         return;
     }
 
+    // Compressed archive (.zip Deflate/BZip2, .rar, .7z): stream-extract on the fly in RAM!
+    if (entry.is_archive && !entry.archive_stored_direct) {
+        serve_archive_stream(client_fd, method, entry, range_header);
+        return;
+    }
+
     ProxyPipeCtx ctx;
     ctx.self = this;
     ctx.mtx = &mtx_;
@@ -742,11 +800,22 @@ void StreamProxy::serve_stream(
             return;
         }
         ctx.client_requested_range = true;
-        if (ctx.req_has_end) {
+        if (entry.is_archive && entry.archive_stored_direct) {
+            ctx.is_subrange_slice = true;
+            uint64_t up_start = entry.archive_data_offset + ctx.req_start;
+            uint64_t up_end = entry.archive_data_offset +
+                (ctx.req_has_end ? ctx.req_end : (entry.package_size > 0 ? entry.package_size - 1 : 0));
+            curl_range = std::to_string(up_start) + "-" + std::to_string(up_end);
+        } else if (ctx.req_has_end) {
             curl_range = std::to_string(ctx.req_start) + "-" + std::to_string(ctx.req_end);
         } else {
             curl_range = std::to_string(ctx.req_start) + "-";
         }
+    } else if (entry.is_archive && entry.archive_stored_direct && entry.package_size > 0) {
+        ctx.is_subrange_slice = true;
+        uint64_t up_start = entry.archive_data_offset;
+        uint64_t up_end = entry.archive_data_offset + entry.package_size - 1;
+        curl_range = std::to_string(up_start) + "-" + std::to_string(up_end);
     }
 
     CURL* curl = curl_easy_init();
@@ -833,6 +902,108 @@ void StreamProxy::serve_stream(
 
     if (hdr_list) curl_slist_free_all(hdr_list);
     curl_easy_cleanup(curl);
+}
+
+void StreamProxy::serve_archive_stream(
+    int client_fd,
+    const std::string& method,
+    const StreamEntry& entry,
+    const std::string& range_header
+) {
+    uint64_t total_size = entry.package_size;
+    if (total_size == 0) {
+        send_simple_response(client_fd, 502, "Bad Gateway", "text/plain", "Unknown archive PKG size", method == "HEAD");
+        return;
+    }
+
+    uint64_t req_start = 0;
+    uint64_t req_end = total_size - 1;
+    bool req_has_end = true;
+    bool is_range = false;
+
+    if (!range_header.empty()) {
+        if (!parse_byte_range(range_header, total_size, req_start, req_end, req_has_end)) {
+            send_simple_response(client_fd, 416, "Range Not Satisfiable", "text/plain", "Invalid Range", method == "HEAD");
+            return;
+        }
+        if (!req_has_end || req_end >= total_size) req_end = total_size - 1;
+        is_range = true;
+    }
+
+    uint64_t send_len = req_end - req_start + 1;
+    bool headers_sent = false;
+    uint64_t window = 0;
+    auto last_tick = std::chrono::steady_clock::now();
+
+    auto send_headers_once = [&]() -> bool {
+        if (headers_sent) return true;
+        headers_sent = true;
+        std::ostringstream oss;
+        if (is_range) {
+            oss << "HTTP/1.1 206 Partial Content\r\n"
+                << "Content-Range: bytes " << req_start << "-" << req_end << "/" << total_size << "\r\n";
+        } else {
+            oss << "HTTP/1.1 200 OK\r\n";
+        }
+        oss << "Content-Type: application/octet-stream\r\n"
+            << "Content-Length: " << send_len << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Content-Disposition: attachment; filename=\"" << entry.filename << "\"\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hdr = oss.str();
+        return send_all(client_fd, hdr.data(), hdr.size());
+    };
+
+    if (method == "HEAD") {
+        send_headers_once();
+        return;
+    }
+
+    std::string stream_err;
+    bool ok = archive_stream::stream_archive_entry(
+        entry.upstream_url,
+        entry.custom_headers,
+        entry.archive_entry_name,
+        req_start,
+        send_len,
+        running_,
+        [&](const uint8_t* data, size_t len) -> bool {
+            if (!send_headers_once()) return false;
+            if (!send_all(client_fd, data, len)) return false;
+
+            window += len;
+            auto now = std::chrono::steady_clock::now();
+            double dt = std::chrono::duration<double>(now - last_tick).count();
+            if (dt >= 0.25) {
+                double bps = static_cast<double>(window) / dt;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    auto it = entries_.find(entry.id);
+                    if (it != entries_.end()) {
+                        it->second.bytes_streamed += window;
+                        it->second.speed_bps = bps;
+                    }
+                }
+                window = 0;
+                last_tick = now;
+            }
+            return true;
+        },
+        &stream_err
+    );
+
+    if (window > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(entry.id);
+        if (it != entries_.end()) {
+            it->second.bytes_streamed += window;
+        }
+    }
+
+    if (!ok && !headers_sent) {
+        send_simple_response(client_fd, 502, "Bad Gateway", "text/plain",
+                             stream_err.empty() ? "Archive stream failed" : stream_err);
+    }
 }
 
 void StreamProxy::serve_local_file(

@@ -1,4 +1,5 @@
 #include "downloader.hpp"
+#include "archive_stream.hpp"
 #include "pkg_installer.hpp"
 #include "../third_party/json.hpp"
 
@@ -428,8 +429,18 @@ void DownloadManager::resume_task(const std::string& task_id) {
                 if (t.stream_mode && t.bgft_task_id >= 0 && t.state == TaskState::Paused) {
                     // Ensure stream entry is present in StreamProxy before resuming BGFT!
                     if (!stream_proxy_.has_stream(t.id) && t.total_bytes > 0) {
-                        bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
-                        stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                        if (t.is_archive) {
+                            std::string clean_url, unused_entry;
+                            archive_stream::split_url_and_entry(t.url, clean_url, unused_entry);
+                            stream_proxy_.register_archive_stream(
+                                t.id, clean_url, t.archive_entry_name, t.title, t.total_bytes,
+                                t.digest_hex, t.custom_headers, t.archive_stored_direct, t.archive_data_offset
+                            );
+                            t.via_proxy = true;
+                        } else {
+                            bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
+                            stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                        }
                     }
                     bgft_to_resume = t.bgft_task_id;
                     need_requeue_if_resume_fails = true;
@@ -629,6 +640,10 @@ void DownloadManager::save_queue_locked() {
         item["state"] = task_state_to_string(t.state);
         item["stream_mode"] = t.stream_mode;
         item["via_proxy"] = t.via_proxy;
+        item["is_archive"] = t.is_archive;
+        item["archive_entry_name"] = t.archive_entry_name;
+        item["archive_stored_direct"] = t.archive_stored_direct;
+        item["archive_data_offset"] = t.archive_data_offset;
         item["content_type"] = t.content_type;
         item["downloaded_bytes"] = t.downloaded_bytes;
         item["total_bytes"] = t.total_bytes;
@@ -670,6 +685,10 @@ void DownloadManager::load_queue() {
             t.state = task_state_from_string(item.value("state", "paused"));
             t.stream_mode = item.value("stream_mode", t.part_path.empty());
             t.via_proxy = item.value("via_proxy", false);
+            t.is_archive = item.value("is_archive", false);
+            t.archive_entry_name = item.value("archive_entry_name", "");
+            t.archive_stored_direct = item.value("archive_stored_direct", false);
+            t.archive_data_offset = item.value("archive_data_offset", 0ULL);
             t.content_type = item.value("content_type", 0x1AU);
             t.downloaded_bytes = item.value("downloaded_bytes", 0ULL);
             t.total_bytes = item.value("total_bytes", 0ULL);
@@ -690,8 +709,18 @@ void DownloadManager::load_queue() {
             } else if (t.stream_mode) {
                 // Re-register deterministic stream route on StreamProxy so PS4 BGFT can resume seamlessly!
                 if (t.total_bytes > 0) {
-                    bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
-                    stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                    if (t.is_archive) {
+                        std::string clean_url, unused_entry;
+                        archive_stream::split_url_and_entry(t.url, clean_url, unused_entry);
+                        stream_proxy_.register_archive_stream(
+                            t.id, clean_url, t.archive_entry_name, t.title, t.total_bytes,
+                            t.digest_hex, t.custom_headers, t.archive_stored_direct, t.archive_data_offset
+                        );
+                        t.via_proxy = true;
+                    } else {
+                        bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
+                        stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                    }
                 }
 
                 // Try re-attaching to an existing native BGFT task across app restarts/reboots
@@ -833,9 +862,52 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         save_queue_locked();
     }
 
-    // Step 1: Zero-disk 4 KB remote PKG header probe!
-    PkgMetadata meta = pkg_installer::probe_remote_pkg(url, headers);
-    if (stop_flag_.load()) return;
+    // Step 1: Zero-disk remote PKG or Archive (.zip / .rar / .7z) probe!
+    std::string clean_url;
+    std::string wanted_entry;
+    archive_stream::split_url_and_entry(url, clean_url, wanted_entry);
+
+    bool is_archive = false;
+    std::string archive_entry_name;
+    bool archive_stored_direct = false;
+    uint64_t archive_data_offset = 0;
+    std::string archive_tag;
+    std::vector<std::pair<std::string, uint64_t>> extra_archive_pkgs;
+
+    PkgMetadata meta;
+    bool try_archive = (!wanted_entry.empty() ||
+                        archive_stream::detect_by_url(clean_url) != archive_stream::ArchiveType::None);
+
+    if (!try_archive) {
+        meta = pkg_installer::probe_remote_pkg(clean_url, headers);
+        if (stop_flag_.load()) return;
+        // If URL had no extension (e.g. redirect/cloud link) and magic isn't \x7FCNT, probe as archive!
+        if (!meta.valid && meta.error.find("Invalid PKG magic") != std::string::npos) {
+            try_archive = true;
+        }
+    }
+
+    if (try_archive) {
+        archive_stream::ArchiveProbeResult ar = archive_stream::probe_remote_archive(clean_url, headers, wanted_entry);
+        if (stop_flag_.load()) return;
+        if (ar.ok && !ar.pkg_entries.empty()) {
+            const auto& primary = ar.pkg_entries[0];
+            meta = primary.pkg_meta;
+            is_archive = true;
+            archive_entry_name = primary.entry_name;
+            archive_stored_direct = primary.is_stored_zip;
+            archive_data_offset = primary.zip_data_offset;
+            archive_tag = archive_stream::archive_type_name(ar.type);
+
+            if (wanted_entry.empty() && ar.pkg_entries.size() > 1) {
+                for (size_t i = 1; i < ar.pkg_entries.size(); ++i) {
+                    extra_archive_pkgs.push_back({ar.pkg_entries[i].entry_name, ar.pkg_entries[i].uncompressed_size});
+                }
+            }
+        } else if (!meta.valid) {
+            meta.error = ar.error.empty() ? "Archive probe failed" : ar.error;
+        }
+    }
 
     if (!meta.valid) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -862,82 +934,118 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
     }
 
     // Step 2: Register deterministic stream + BGFT JSON manifest
-    // Route directly when plain http:// with no redirect and no custom headers (enables PS4 Rest Mode!).
-    // Otherwise route through embedded zero-disk StreamProxy (handles HTTPS TLS 1.3, redirects, Cookies, Referer).
-    bool prefer_direct = (url.rfind("http://", 0) == 0 &&
-                          meta.final_url.rfind("http://", 0) == 0 &&
-                          meta.final_url == url &&
-                          headers.empty());
     bool via_proxy = false;
-    std::string manifest_url = stream_proxy_.register_stream(
-        task_id,
-        url,
-        title,
-        meta.effective_size(),
-        meta.digest_hex,
-        headers,
-        prefer_direct,
-        &via_proxy
-    );
+    std::string manifest_url;
+    if (is_archive) {
+        std::string src_url = meta.final_url.empty() ? clean_url : meta.final_url;
+        manifest_url = stream_proxy_.register_archive_stream(
+            task_id,
+            src_url,
+            archive_entry_name,
+            title,
+            meta.effective_size(),
+            meta.digest_hex,
+            headers,
+            archive_stored_direct,
+            archive_data_offset
+        );
+        via_proxy = true;
+    } else {
+        // Route directly when plain http:// with no redirect and no custom headers (enables PS4 Rest Mode!).
+        // Otherwise route through embedded zero-disk StreamProxy (handles HTTPS TLS 1.3, redirects, Cookies, Referer).
+        bool prefer_direct = (clean_url.rfind("http://", 0) == 0 &&
+                              meta.final_url.rfind("http://", 0) == 0 &&
+                              meta.final_url == clean_url &&
+                              headers.empty());
+        manifest_url = stream_proxy_.register_stream(
+            task_id,
+            clean_url,
+            title,
+            meta.effective_size(),
+            meta.digest_hex,
+            headers,
+            prefer_direct,
+            &via_proxy
+        );
+    }
 
     // Step 3: Register & start native BGFT simultaneous download+install task (1x space, zero temp file!)
     StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
 
-    std::lock_guard<std::mutex> lk(mtx_);
-    auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == task_id; });
-    if (it == tasks_.end()) {
-        if (sres.ok && sres.task_id >= 0) pkg_installer::cancel_stream(sres.task_id);
-        stream_proxy_.unregister_stream(task_id);
-        return;
-    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const DownloadTask& t) { return t.id == task_id; });
+        if (it == tasks_.end()) {
+            if (sres.ok && sres.task_id >= 0) pkg_installer::cancel_stream(sres.task_id);
+            stream_proxy_.unregister_stream(task_id);
+            return;
+        }
 
-    // If user paused or deleted while probing
-    if (it->state != TaskState::Downloading) {
-        if (sres.ok && sres.task_id >= 0) {
-            if (it->state == TaskState::Paused) {
-                it->bgft_task_id = sres.task_id;
-                pkg_installer::pause_stream(sres.task_id);
+        // If user paused or deleted while probing
+        if (it->state != TaskState::Downloading) {
+            if (sres.ok && sres.task_id >= 0) {
+                if (it->state == TaskState::Paused) {
+                    it->bgft_task_id = sres.task_id;
+                    pkg_installer::pause_stream(sres.task_id);
+                } else {
+                    pkg_installer::cancel_stream(sres.task_id);
+                    stream_proxy_.unregister_stream(task_id);
+                }
+            }
+            save_queue_locked();
+            return;
+        }
+
+        it->content_id = meta.content_id;
+        if (it->title_id.empty()) it->title_id = meta.title_id;
+        it->content_type = meta.content_type;
+        it->digest_hex = meta.digest_hex;
+        it->total_bytes = meta.effective_size();
+        it->supports_range = meta.supports_range;
+        it->via_proxy = via_proxy;
+        it->is_archive = is_archive;
+        it->archive_entry_name = archive_entry_name;
+        it->archive_stored_direct = archive_stored_direct;
+        it->archive_data_offset = archive_data_offset;
+
+        if (sres.already_installed) {
+            it->state = TaskState::Installed;
+            it->downloaded_bytes = it->total_bytes;
+            it->install_percent = 100;
+            it->bgft_task_id = -1;
+            stream_proxy_.unregister_stream(task_id);
+            push_toast(cfg_.is_arabic() ? ("مثبّت مسبقاً: " + title) : ("Already installed: " + title));
+        } else if (!sres.ok) {
+            it->state = TaskState::Error;
+            it->error_message = sres.message;
+            it->bgft_task_id = -1;
+            stream_proxy_.unregister_stream(task_id);
+            push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
+        } else {
+            it->bgft_task_id = sres.task_id;
+            it->bgft_seen_active = false;
+            it->last_polled_ms = now_steady_ms();
+            it->last_polled_bytes = 0;
+            it->error_message.clear();
+            if (is_archive) {
+                push_toast(cfg_.is_arabic()
+                    ? ("فك ضغط وتثبيت مباشر (" + archive_tag + "): " + title)
+                    : ("Live-Extracting & Installing (" + archive_tag + "): " + title));
             } else {
-                pkg_installer::cancel_stream(sres.task_id);
-                stream_proxy_.unregister_stream(task_id);
+                push_toast(cfg_.is_arabic()
+                    ? ("جاري التحميل والتثبيت المباشر (1x): " + title)
+                    : ("Stream-Installing (1x space): " + title));
             }
         }
         save_queue_locked();
-        return;
     }
 
-    it->content_id = meta.content_id;
-    if (it->title_id.empty()) it->title_id = meta.title_id;
-    it->content_type = meta.content_type;
-    it->digest_hex = meta.digest_hex;
-    it->total_bytes = meta.effective_size();
-    it->supports_range = meta.supports_range;
-    it->via_proxy = via_proxy;
-
-    if (sres.already_installed) {
-        it->state = TaskState::Installed;
-        it->downloaded_bytes = it->total_bytes;
-        it->install_percent = 100;
-        it->bgft_task_id = -1;
-        stream_proxy_.unregister_stream(task_id);
-        push_toast(cfg_.is_arabic() ? ("مثبّت مسبقاً: " + title) : ("Already installed: " + title));
-    } else if (!sres.ok) {
-        it->state = TaskState::Error;
-        it->error_message = sres.message;
-        it->bgft_task_id = -1;
-        stream_proxy_.unregister_stream(task_id);
-        push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
-    } else {
-        it->bgft_task_id = sres.task_id;
-        it->bgft_seen_active = false;
-        it->last_polled_ms = now_steady_ms();
-        it->last_polled_bytes = 0;
-        it->error_message.clear();
-        push_toast(cfg_.is_arabic()
-            ? ("جاري التحميل والتثبيت المباشر (1x): " + title)
-            : ("Stream-Installing (1x space): " + title));
+    // Auto-enqueue any extra .pkg files found inside a multi-PKG archive!
+    for (const auto& [entry_name, entry_sz] : extra_archive_pkgs) {
+        auto slash = entry_name.find_last_of("/\\");
+        std::string base = (slash == std::string::npos) ? entry_name : entry_name.substr(slash + 1);
+        enqueue(base, clean_url + "#entry=" + entry_name, "", entry_sz, headers);
     }
-    save_queue_locked();
 }
 
 void DownloadManager::poll_active_streams() {

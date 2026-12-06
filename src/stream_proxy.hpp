@@ -23,6 +23,10 @@ struct StreamEntry {
     std::map<std::string, std::string> custom_headers;
     std::string manifest_json;
     bool via_proxy = true;
+    bool is_archive = false;
+    std::string archive_entry_name;
+    bool archive_stored_direct = false;
+    uint64_t archive_data_offset = 0;
     uint64_t bytes_streamed = 0;
     double speed_bps = 0.0;
     int active_connections = 0;
@@ -30,7 +34,8 @@ struct StreamEntry {
 
 // Lightweight, zero-disk-usage multi-threaded HTTP/1.1 streaming proxy & BGFT JSON manifest server.
 // Allows PS4's native libSceBgft to download and install PKGs simultaneously (1x storage, zero temp files)
-// even from HTTPS (TLS 1.3), redirected (GitHub Releases), or header-authenticated (Cookie/Referer) URLs.
+// even from HTTPS (TLS 1.3), redirected (GitHub Releases), header-authenticated (Cookie/Referer) URLs,
+// or compressed .zip / .rar / .7z archives extracted on the fly in RAM!
 class StreamProxy {
 public:
     StreamProxy();
@@ -61,6 +66,20 @@ public:
         bool* out_via_proxy = nullptr
     );
 
+    // Registers a remote compressed archive (.zip / .rar / .7z) PKG entry for zero-disk live
+    // extraction & BGFT stream-install (/stream/<id>.pkg).
+    std::string register_archive_stream(
+        const std::string& id,
+        const std::string& archive_url,
+        const std::string& entry_name,
+        const std::string& filename,
+        uint64_t uncompressed_size,
+        const std::string& digest_hex,
+        const std::map<std::string, std::string>& headers = {},
+        bool stored_direct = false,
+        uint64_t data_offset = 0
+    );
+
     // Registers a local .pkg file on this PS4 for PS4-to-PS4 LAN transfer (/local-pkg/<id>.pkg).
     std::string register_local_file(
         const std::string& id,
@@ -78,6 +97,12 @@ private:
     void accept_loop();
     void handle_client(int client_fd);
     void serve_stream(
+        int client_fd,
+        const std::string& method,
+        const StreamEntry& entry,
+        const std::string& range_header
+    );
+    void serve_archive_stream(
         int client_fd,
         const std::string& method,
         const StreamEntry& entry,

@@ -467,12 +467,12 @@ std::string WebBridgeServer::build_dashboard_html() const {
 <div class="wrap">
   <div class="card">
     <h1>PS4 PKG Store <span class="badge" id="disk">PS4 متصل</span></h1>
-    <p class="muted">أرسل رابط ملف <b>.pkg</b> مباشر ليبدأ <b>التحميل والتثبيت المباشر في نفس الوقت</b> عبر BGFT (1x)، أو أرسله لجميع أجهزة PS4 على الشبكة دفعة واحدة!</p>
+    <p class="muted">أرسل رابط ملف <b>.pkg</b> أو ملف مضغوط (<b>.zip / .rar / .7z</b>) ليبدأ <b>فك الضغط والتحميل والتثبيت المباشر في نفس الوقت</b> عبر BGFT (1x)، أو أرسله لجميع أجهزة PS4 على الشبكة دفعة واحدة!</p>
     <div id="msg"></div>
     <label>اسم اللعبة / التطبيق (اختياري)</label>
     <input id="title" placeholder="مثال: Apollo Save Tool">
-    <label>رابط الـ PKG المباشر (HTTP / HTTPS)</label>
-    <input id="url" dir="ltr" placeholder="https://example.com/game.pkg">
+    <label>الرابط المباشر (.pkg / .zip / .rar / .7z)</label>
+    <input id="url" dir="ltr" placeholder="https://example.com/game.pkg or game.zip / .rar / .7z">
     <label class="chk"><input type="checkbox" id="allPeers"> إرسال لجميع أجهزة PS4 المكتشفة على الشبكة أيضاً (Multi-PS4)</label>
     <details style="margin-top:10px;">
       <summary style="cursor:pointer;color:var(--muted);font-size:13px;">ترويسات إضافية اختيارية (Cookie / Referer)</summary>

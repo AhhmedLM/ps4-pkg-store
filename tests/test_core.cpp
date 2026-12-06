@@ -495,6 +495,72 @@ int main() {
         std::cout << "[PASS] PS4-to-PS4 LAN transfer & Multi-Console push (1x storage, 0 temp files on receiver!)\n";
     }
 
+    // 9. Test Zero-Disk Live Archive Extraction + BGFT Stream-Install (.zip Store, .zip Deflate, .7z)
+    {
+        std::string arch_dir = test_dir + "/archives";
+        config::ensure_dir(arch_dir);
+        std::string raw_pkg = arch_dir + "/game.pkg";
+        {
+            std::ofstream ofs(raw_pkg, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(pkg_bytes.data()), pkg_bytes.size());
+        }
+
+        std::string zip_store_path = arch_dir + "/game_store.zip";
+        std::string zip_deflate_path = arch_dir + "/game_deflate.zip";
+        std::string sevenz_path = arch_dir + "/game.7z";
+
+        int rc1 = std::system(("zip -0 -q -j " + zip_store_path + " " + raw_pkg).c_str());
+        int rc2 = std::system(("zip -6 -q -j " + zip_deflate_path + " " + raw_pkg).c_str());
+        int rc3 = std::system(("7z a -bd -bso0 -bsp0 " + sevenz_path + " " + raw_pkg).c_str());
+        assert(rc1 == 0 && rc2 == 0 && rc3 == 0);
+
+        auto run_archive_stream_test = [&](const std::string& path, const std::string& label, const std::string& run_name, int proxy_port) {
+            std::ifstream ifs(path, std::ios::binary);
+            std::vector<uint8_t> arch_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            assert(!arch_bytes.empty());
+
+            RangeTestHttpServer srv(arch_bytes);
+            int port = srv.start();
+            assert(port > 0);
+
+            AppConfig cfg = config::load(test_dir + "/" + run_name);
+            cfg.stream_install = true;
+            cfg.stream_proxy_port = proxy_port;
+
+            DownloadManager dl(cfg);
+            dl.start();
+
+            std::string url = "http://127.0.0.1:" + std::to_string(port) + "/" + label;
+            dl.enqueue(label, url, "", 0);
+
+            bool installed = false;
+            for (int i = 0; i < 120; ++i) {
+                auto snap = dl.tasks_snapshot();
+                if (!snap.empty() && snap[0].state == TaskState::Installed) {
+                    installed = true;
+                    assert(snap[0].is_archive);
+                    assert(snap[0].downloaded_bytes == pkg_bytes.size());
+                    break;
+                }
+                if (!snap.empty() && snap[0].state == TaskState::Error) {
+                    std::cerr << "Archive test failed (" << label << "): " << snap[0].error_message << "\n";
+                    assert(false);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            dl.stop();
+            srv.stop();
+
+            assert(installed);
+            assert(count_files_in_dir(cfg.download_dir) == 0); // Zero temp files on disk!
+        };
+
+        run_archive_stream_test(zip_store_path, "game_store.zip", "run_zip_store", 18160);
+        run_archive_stream_test(zip_deflate_path, "game_deflate.zip", "run_zip_deflate", 18170);
+        run_archive_stream_test(sevenz_path, "game.7z", "run_7z", 18180);
+        std::cout << "[PASS] Zero-Disk Live Archive Stream-Install (.zip Store, .zip Deflate, .7z — 0 temp files!)\n";
+    }
+
     pkg_installer::shutdown();
     curl_global_cleanup();
     std::cout << "\nALL CORE TESTS PASSED!\n";

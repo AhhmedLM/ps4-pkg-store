@@ -40,6 +40,10 @@ struct DownloadTask {
     TaskState state = TaskState::Queued;
     bool stream_mode = true;      // True = simultaneous download + install via BGFT (1x space, zero temp file)
     bool via_proxy = false;       // True = BGFT pulls through embedded zero-disk StreamProxy
+    bool is_archive = false;      // True = live-extracting .pkg from remote .zip / .rar / .7z
+    std::string archive_entry_name;
+    bool archive_stored_direct = false;
+    uint64_t archive_data_offset = 0;
     uint32_t content_type = 0x1A; // 0x1A=GD, 0x1B=AC, 0x1C=AL, 0x1E=DP
     int32_t bgft_task_id = -1;
     bool bgft_seen_active = false;
