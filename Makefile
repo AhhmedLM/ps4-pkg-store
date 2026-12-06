@@ -1,6 +1,6 @@
 TITLE       := PS4 PKG Store
 VERSION     := 01.00
-APP_VER     := 01.41
+APP_VER     := 01.42
 TITLE_ID    := PKGS00001
 CONTENT_ID  := IV0000-PKGS00001_00-PS4PKGSTORE00001
 PKG_OUT     := PS4_PKG_Store.pkg
@@ -77,11 +77,11 @@ PS4_GP4     := $(TOOLCHAIN)/bin/linux/create-gp4
 PS4_CXXFLAGS := --target=x86_64-pc-freebsd12-elf -std=c++17 -O2 -fPIC -funwind-tables \
 	-D__PS4__ -D__OPENORBIS__ -D__ORBIS__ -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE \
 	-isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -isystem $(TOOLCHAIN)/include/c++/v1 \
-	-I$(TOOLCHAIN)/usr/include -I$(TOOLCHAIN)/usr/include/SDL2 -Isrc -Ithird_party
+	-Ithird_party/ps4_libs -I$(TOOLCHAIN)/usr/include -I$(TOOLCHAIN)/usr/include/SDL2 -Isrc -Ithird_party
 
 PS4_LIBS := \
 	-L$(TOOLCHAIN)/lib -L$(TOOLCHAIN)/usr/lib \
-	-lSDL2_ttf -lfreetype -larchive -lbz2 -lpng16 -lz \
+	-lSDL2_ttf -lfreetype third_party/ps4_libs/libarchive.a third_party/ps4_libs/liblzma.a -lbz2 -lpng16 -lz \
 	-lSDL2 -lsamplerate \
 	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz \
 	-lSceUserService -lSceAudioOut -lScePad \
