@@ -1,36 +1,23 @@
 #pragma once
 
 #include <functional>
-#include <pthread.h>
+#include <thread>
+#include <utility>
 
 namespace thread_util {
 
-constexpr size_t kLargeStackSize = 2 * 1024 * 1024; // 2 MB stack (safe for mbedTLS + libcurl + BGFT on PS4)
-
-inline void* pthread_trampoline(void* arg) {
-    auto* fn = static_cast<std::function<void()>*>(arg);
-    if (fn) {
-        (*fn)();
-        delete fn;
-    }
-    return nullptr;
-}
-
-inline bool spawn_detached(std::function<void()> fn, size_t stack_size = kLargeStackSize) {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, stack_size);
-
-    auto* heap_fn = new std::function<void()>(std::move(fn));
-    pthread_t tid{};
-    int rc = pthread_create(&tid, &attr, pthread_trampoline, heap_fn);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        delete heap_fn;
+// NOTE: On PS4 OpenOrbis, musl's pthread_attr_t (56-byte struct) does NOT match
+// PS4 libkernel's FreeBSD pthread_attr_t (pointer), so calling pthread_attr_init /
+// pthread_attr_setstacksize / pthread_create(&tid, &attr, ...) crashes immediately.
+// Using std::thread calls pthread_create(&tid, nullptr, ...), which safely uses
+// PS4's native default stack and never triggers the pthread_attr_t ABI mismatch.
+inline bool spawn_detached(std::function<void()> fn) {
+    try {
+        std::thread(std::move(fn)).detach();
+        return true;
+    } catch (...) {
         return false;
     }
-    return true;
 }
 
 class JoinableThread {
@@ -41,35 +28,26 @@ public:
     JoinableThread(const JoinableThread&) = delete;
     JoinableThread& operator=(const JoinableThread&) = delete;
 
-    bool start(std::function<void()> fn, size_t stack_size = kLargeStackSize) {
+    bool start(std::function<void()> fn) {
         join();
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, stack_size);
-
-        auto* heap_fn = new std::function<void()>(std::move(fn));
-        int rc = pthread_create(&tid_, &attr, pthread_trampoline, heap_fn);
-        pthread_attr_destroy(&attr);
-        if (rc != 0) {
-            delete heap_fn;
+        try {
+            th_ = std::thread(std::move(fn));
+            return true;
+        } catch (...) {
             return false;
         }
-        active_ = true;
-        return true;
     }
 
-    bool joinable() const { return active_; }
+    bool joinable() const { return th_.joinable(); }
 
     void join() {
-        if (active_) {
-            pthread_join(tid_, nullptr);
-            active_ = false;
+        if (th_.joinable()) {
+            th_.join();
         }
     }
 
 private:
-    pthread_t tid_{};
-    bool active_ = false;
+    std::thread th_;
 };
 
 } // namespace thread_util
