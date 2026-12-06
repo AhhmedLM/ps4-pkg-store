@@ -23,6 +23,7 @@ struct ArchivePkgEntry {
     uint64_t uncompressed_size = 0;
     bool is_stored_zip = false;
     uint64_t zip_data_offset = 0;
+    std::vector<uint8_t> head_cache; // First <=64 KB of extracted PKG for instant BGFT header Range probes
     PkgMetadata pkg_meta;
 };
 

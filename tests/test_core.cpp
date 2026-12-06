@@ -558,7 +558,51 @@ int main() {
         run_archive_stream_test(zip_store_path, "game_store.zip", "run_zip_store", 18160);
         run_archive_stream_test(zip_deflate_path, "game_deflate.zip", "run_zip_deflate", 18170);
         run_archive_stream_test(sevenz_path, "game.7z", "run_7z", 18180);
-        std::cout << "[PASS] Zero-Disk Live Archive Stream-Install (.zip Store, .zip Deflate, .7z — 0 temp files!)\n";
+
+        // Also test multi-PKG solid 7z (e.g. DLC pack with 2 .pkg files!)
+        std::string raw_pkg2 = arch_dir + "/dlc_pack_2.pkg";
+        {
+            std::ofstream ofs(raw_pkg2, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(pkg_bytes.data()), pkg_bytes.size());
+        }
+        std::string multi_7z = arch_dir + "/dlc_pack.7z";
+        int rc4 = std::system(("7z a -bd -bso0 -bsp0 " + multi_7z + " " + raw_pkg + " " + raw_pkg2).c_str());
+        assert(rc4 == 0);
+        {
+            std::ifstream ifs(multi_7z, std::ios::binary);
+            std::vector<uint8_t> mbytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            RangeTestHttpServer srv(mbytes);
+            int port = srv.start();
+            assert(port > 0);
+
+            AppConfig cfg = config::load(test_dir + "/run_multi_7z");
+            cfg.stream_install = true;
+            cfg.stream_proxy_port = 18190;
+            DownloadManager dl(cfg);
+            dl.start();
+            dl.enqueue("DLC Pack 7z", "http://127.0.0.1:" + std::to_string(port) + "/dlc_pack.7z", "", 0);
+
+            int installed_cnt = 0;
+            for (int i = 0; i < 160; ++i) {
+                auto snap = dl.tasks_snapshot();
+                installed_cnt = 0;
+                for (const auto& t : snap) {
+                    if (t.state == TaskState::Installed) ++installed_cnt;
+                    if (t.state == TaskState::Error) {
+                        std::cerr << "Multi-7z task error (" << t.title << "): " << t.error_message << "\n";
+                        assert(false);
+                    }
+                }
+                if (installed_cnt == 2) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            dl.stop();
+            srv.stop();
+            assert(installed_cnt == 2);
+            assert(count_files_in_dir(cfg.download_dir) == 0);
+        }
+
+        std::cout << "[PASS] Zero-Disk Live Archive Stream-Install (.zip Store, .zip Deflate, .7z & Multi-PKG 7z — 0 temp files!)\n";
     }
 
     pkg_installer::shutdown();

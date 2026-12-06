@@ -56,7 +56,12 @@ public:
         std::string url,
         const std::map<std::string, std::string>& headers,
         const std::atomic<bool>* running_flag = nullptr
-    ) : url_(std::move(url)), headers_(headers), running_(running_flag) {
+    ) : headers_(headers), running_(running_flag) {
+        url_.reserve(url.size() + 16);
+        for (char c : url) {
+            if (c == ' ') url_ += "%20";
+            else url_.push_back(c);
+        }
         curl_ = curl_easy_init();
         bool has_ua = false;
         for (const auto& [k, v] : headers_) {
@@ -95,6 +100,7 @@ public:
         return true;
     }
 
+    void reset_position() { pos_ = 0; }
     const std::string& final_url() const { return final_url_.empty() ? url_ : final_url_; }
     uint64_t total_size() const { return total_size_; }
     bool supports_range() const { return supports_range_; }
@@ -520,89 +526,163 @@ ArchiveProbeResult probe_remote_archive(
         return res;
     }
 
-    struct archive* a = open_libarchive_reader(reader);
-    if (!a) {
-        res.error = std::string("Failed to open ") + archive_type_name(res.type) + " archive";
-        return res;
-    }
+    // Phase 1 (for seekable ZIP / 7Z): instant metadata-only directory scan (ZERO decompression!).
+    // Avoids decompressing gigabytes of a solid 7z block when scanning multi-PKG DLC packs!
+    bool can_two_phase = reader.supports_range() &&
+                         (res.type == ArchiveType::Zip || res.type == ArchiveType::SevenZip);
 
-    struct archive_entry* entry = nullptr;
-    int r = ARCHIVE_OK;
-    bool probed_target = false;
+    auto read_head_cache = [&](struct archive* a, ArchivePkgEntry& item, std::string& out_err) -> bool {
+        // Read up to 64 KB (0x10000) so we parse the 4 KB PKG header AND cache it for instant BGFT header probes!
+        constexpr size_t kHeadCacheBytes = 64 * 1024;
+        std::vector<uint8_t> head_buf(kHeadCacheBytes);
+        size_t got = 0;
+        while (got < head_buf.size()) {
+            la_ssize_t n = archive_read_data(a, head_buf.data() + got, head_buf.size() - got);
+            if (n < 0) {
+                const char* aerr = archive_error_string(a);
+                out_err = aerr ? std::string("Archive decompress error: ") + aerr
+                               : "Archive decompression failed (unsupported compression?)";
+                return false;
+            }
+            if (n == 0) break;
+            got += static_cast<size_t>(n);
+        }
+        head_buf.resize(got);
 
-    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
-        const char* path_c = archive_entry_pathname(entry);
-        std::string name = path_c ? path_c : "";
-        if (!is_pkg_entry_name(name)) {
+        item.pkg_meta = pkg_installer::parse_pkg_header(head_buf.data(), head_buf.size(), item.uncompressed_size);
+        item.pkg_meta.final_url = res.final_url;
+        item.pkg_meta.supports_range = true;
+        if (item.uncompressed_size == 0 && item.pkg_meta.valid) {
+            item.uncompressed_size = item.pkg_meta.effective_size();
+        }
+        item.head_cache = std::move(head_buf);
+        return true;
+    };
+
+    if (can_two_phase) {
+        struct archive* a = open_libarchive_reader(reader);
+        if (!a) {
+            res.error = std::string("Failed to open ") + archive_type_name(res.type) + " archive";
+            return res;
+        }
+        struct archive_entry* entry = nullptr;
+        int r = ARCHIVE_OK;
+        while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+            const char* path_c = archive_entry_pathname(entry);
+            std::string name = path_c ? path_c : "";
+            if (is_pkg_entry_name(name)) {
+                ArchivePkgEntry item;
+                item.entry_name = name;
+                la_int64_t sz = archive_entry_size(entry);
+                if (sz > 0) item.uncompressed_size = static_cast<uint64_t>(sz);
+                res.pkg_entries.push_back(std::move(item));
+            }
             archive_read_data_skip(a);
-            continue;
+        }
+        if (r == ARCHIVE_FATAL && res.pkg_entries.empty()) {
+            const char* aerr = archive_error_string(a);
+            res.error = aerr ? std::string("Archive read error: ") + aerr
+                             : "Failed to read archive headers";
+            archive_read_free(a);
+            return res;
+        }
+        archive_read_free(a);
+
+        if (res.pkg_entries.empty()) {
+            res.error = std::string("No .pkg file found inside ") + archive_type_name(res.type) + " archive";
+            return res;
         }
 
-        ArchivePkgEntry item;
-        item.entry_name = name;
-        la_int64_t sz = archive_entry_size(entry);
-        if (sz > 0) item.uncompressed_size = static_cast<uint64_t>(sz);
+        // Move target entry to index 0
+        if (!wanted_entry.empty()) {
+            for (size_t i = 0; i < res.pkg_entries.size(); ++i) {
+                if (res.pkg_entries[i].entry_name == wanted_entry) {
+                    if (i != 0) std::swap(res.pkg_entries[0], res.pkg_entries[i]);
+                    break;
+                }
+            }
+        }
 
-        bool is_target = (!wanted_entry.empty()) ? (name == wanted_entry) : (!probed_target);
-        if (is_target) {
-            // Decompress ONLY the first 4 KB of this .pkg entry in RAM!
-            std::vector<uint8_t> head_buf(0x1000);
-            size_t got = 0;
-            while (got < head_buf.size()) {
-                la_ssize_t n = archive_read_data(a, head_buf.data() + got, head_buf.size() - got);
-                if (n < 0) {
-                    const char* aerr = archive_error_string(a);
-                    res.error = aerr ? std::string("Archive decompress error: ") + aerr
-                                     : "Archive decompression failed (unsupported compression?)";
+        // Phase 2: Read ONLY the first 64 KB of res.pkg_entries[0], then close immediately!
+        reader.reset_position();
+        struct archive* a2 = open_libarchive_reader(reader);
+        if (!a2) {
+            res.error = "Failed to reopen archive for PKG header probe";
+            return res;
+        }
+        std::vector<uint8_t> discard_buf(65536);
+        bool found_target = false;
+        while (archive_read_next_header(a2, &entry) == ARCHIVE_OK) {
+            const char* path_c = archive_entry_pathname(entry);
+            std::string name = path_c ? path_c : "";
+            if (name == res.pkg_entries[0].entry_name) {
+                std::string derr;
+                if (!read_head_cache(a2, res.pkg_entries[0], derr)) {
+                    res.error = derr;
+                    archive_read_free(a2);
+                    return res;
+                }
+                found_target = true;
+                break; // STOP immediately without skipping the rest of a solid block!
+            }
+            if (res.type == ArchiveType::SevenZip) {
+                // Solid 7z requires draining preceding entries via archive_read_data (not skip)
+                while (archive_read_data(a2, discard_buf.data(), discard_buf.size()) > 0) {}
+            } else {
+                archive_read_data_skip(a2);
+            }
+        }
+        archive_read_free(a2);
+        if (!found_target) {
+            res.error = "Target PKG entry disappeared during probe";
+            return res;
+        }
+    } else {
+        // Streaming single-pass probe (for RAR or non-Range HTTP servers)
+        struct archive* a = open_libarchive_reader(reader);
+        if (!a) {
+            res.error = std::string("Failed to open ") + archive_type_name(res.type) + " archive";
+            return res;
+        }
+        struct archive_entry* entry = nullptr;
+        int r = ARCHIVE_OK;
+        while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+            const char* path_c = archive_entry_pathname(entry);
+            std::string name = path_c ? path_c : "";
+            if (!is_pkg_entry_name(name)) {
+                archive_read_data_skip(a);
+                continue;
+            }
+            ArchivePkgEntry item;
+            item.entry_name = name;
+            la_int64_t sz = archive_entry_size(entry);
+            if (sz > 0) item.uncompressed_size = static_cast<uint64_t>(sz);
+
+            bool is_target = wanted_entry.empty() || (name == wanted_entry);
+            if (is_target) {
+                std::string derr;
+                if (!read_head_cache(a, item, derr)) {
+                    res.error = derr;
                     archive_read_free(a);
                     return res;
                 }
-                if (n == 0) break;
-                got += static_cast<size_t>(n);
+                res.pkg_entries.push_back(std::move(item));
+                break; // Stop immediately after reading target header!
             }
-            head_buf.resize(got);
-
-            item.pkg_meta = pkg_installer::parse_pkg_header(head_buf.data(), head_buf.size(), item.uncompressed_size);
-            item.pkg_meta.final_url = res.final_url;
-            item.pkg_meta.supports_range = true;
-            if (item.uncompressed_size == 0 && item.pkg_meta.valid) {
-                item.uncompressed_size = item.pkg_meta.effective_size();
-            }
-            probed_target = true;
+            archive_read_data_skip(a);
         }
-
-        res.pkg_entries.push_back(std::move(item));
-
-        // If we already probed our target and the server is NOT seekable (e.g. non-Range stream),
-        // stop scanning further entries to avoid downloading the entire archive during probe!
-        if (probed_target && (!reader.supports_range() || res.type == ArchiveType::Rar)) {
-            break;
+        if (r == ARCHIVE_FATAL && res.pkg_entries.empty()) {
+            const char* aerr = archive_error_string(a);
+            res.error = aerr ? std::string("Archive read error: ") + aerr
+                             : "Failed to read archive headers";
+            archive_read_free(a);
+            return res;
         }
-        archive_read_data_skip(a);
-    }
-
-    if (r == ARCHIVE_FATAL && res.pkg_entries.empty()) {
-        const char* aerr = archive_error_string(a);
-        res.error = aerr ? std::string("Archive read error: ") + aerr
-                         : "Failed to read archive headers";
         archive_read_free(a);
-        return res;
-    }
 
-    archive_read_free(a);
-
-    if (res.pkg_entries.empty()) {
-        res.error = std::string("No .pkg file found inside ") + archive_type_name(res.type) + " archive";
-        return res;
-    }
-
-    // Move target entry to index 0 for convenience
-    if (!wanted_entry.empty()) {
-        for (size_t i = 0; i < res.pkg_entries.size(); ++i) {
-            if (res.pkg_entries[i].entry_name == wanted_entry) {
-                if (i != 0) std::swap(res.pkg_entries[0], res.pkg_entries[i]);
-                break;
-            }
+        if (res.pkg_entries.empty()) {
+            res.error = std::string("No .pkg file found inside ") + archive_type_name(res.type) + " archive";
+            return res;
         }
     }
 
@@ -648,12 +728,16 @@ bool stream_archive_entry(
         return false;
     }
 
+    ArchiveType atype = detect_by_magic(reader.initial_buf().data(), reader.initial_buf().size());
+    if (atype == ArchiveType::None) atype = detect_by_url(reader.final_url());
+
     struct archive* a = open_libarchive_reader(reader);
     if (!a) {
         if (out_error) *out_error = "Failed to open archive stream";
         return false;
     }
 
+    std::vector<uint8_t> buf(65536); // Heap-allocated 64 KB buffer (PS4 stack safe)
     struct archive_entry* entry = nullptr;
     bool found = false;
     while (running.load() && archive_read_next_header(a, &entry) == ARCHIVE_OK) {
@@ -664,7 +748,11 @@ bool stream_archive_entry(
             found = true;
             break;
         }
-        archive_read_data_skip(a);
+        if (atype == ArchiveType::SevenZip) {
+            while (running.load() && archive_read_data(a, buf.data(), buf.size()) > 0) {}
+        } else {
+            archive_read_data_skip(a);
+        }
     }
 
     if (!found) {
@@ -672,8 +760,6 @@ bool stream_archive_entry(
         archive_read_free(a);
         return false;
     }
-
-    std::vector<uint8_t> buf(65536); // Heap-allocated 64 KB buffer (PS4 stack safe)
     uint64_t cur_off = 0;
     uint64_t sent = 0;
     bool ok = true;

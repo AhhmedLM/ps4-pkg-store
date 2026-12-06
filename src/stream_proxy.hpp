@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 struct StreamStats {
     uint64_t bytes_streamed = 0;
@@ -27,6 +28,7 @@ struct StreamEntry {
     std::string archive_entry_name;
     bool archive_stored_direct = false;
     uint64_t archive_data_offset = 0;
+    std::vector<uint8_t> archive_head_cache;
     uint64_t bytes_streamed = 0;
     double speed_bps = 0.0;
     int active_connections = 0;
@@ -77,7 +79,8 @@ public:
         const std::string& digest_hex,
         const std::map<std::string, std::string>& headers = {},
         bool stored_direct = false,
-        uint64_t data_offset = 0
+        uint64_t data_offset = 0,
+        std::vector<uint8_t> head_cache = {}
     );
 
     // Registers a local .pkg file on this PS4 for PS4-to-PS4 LAN transfer (/local-pkg/<id>.pkg).
@@ -122,5 +125,6 @@ private:
     std::thread accept_thread_;
 
     mutable std::mutex mtx_;
+    std::mutex archive_decode_mtx_; // Serializes heavy LZMA2/RAR5 archive decoders to prevent PS4 OOM
     std::unordered_map<std::string, StreamEntry> entries_;
 };

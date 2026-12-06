@@ -515,7 +515,8 @@ std::string StreamProxy::register_archive_stream(
     const std::string& digest_hex,
     const std::map<std::string, std::string>& headers,
     bool stored_direct,
-    uint64_t data_offset
+    uint64_t data_offset,
+    std::vector<uint8_t> head_cache
 ) {
     std::string base = base_url();
     std::string piece_url = base + "/stream/" + id + ".pkg";
@@ -545,6 +546,7 @@ std::string StreamProxy::register_archive_stream(
     entry.archive_entry_name = entry_name;
     entry.archive_stored_direct = stored_direct;
     entry.archive_data_offset = data_offset;
+    entry.archive_head_cache = std::move(head_cache);
 
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -958,6 +960,20 @@ void StreamProxy::serve_archive_stream(
         send_headers_once();
         return;
     }
+
+    // Fast path: serve BGFT header Range probes (e.g. 0-4095 / 0-65535) instantly from RAM
+    // without re-opening libarchive/liblzma!
+    if (!entry.archive_head_cache.empty() &&
+        req_start < entry.archive_head_cache.size() &&
+        req_end < entry.archive_head_cache.size()) {
+        if (send_headers_once()) {
+            send_all(client_fd, entry.archive_head_cache.data() + req_start, static_cast<size_t>(send_len));
+        }
+        return;
+    }
+
+    // Serialize heavy LZMA2/RAR5 decompression so concurrent BGFT connections never OOM PS4!
+    std::lock_guard<std::mutex> dec_lk(archive_decode_mtx_);
 
     std::string stream_err;
     bool ok = archive_stream::stream_archive_entry(

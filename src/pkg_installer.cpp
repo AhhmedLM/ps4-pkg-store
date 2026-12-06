@@ -277,7 +277,9 @@ void ensure_installer_modules_loaded() {
     if (g_installer_tried) return;
     g_installer_tried = true;
 
-    // Load internal sysmodules via official Orbis Sysmodule API (NEVER sceKernelLoadStartModule on /system/common/lib!)
+    // Load internal sysmodules via official Orbis Sysmodule API (matching flatz RPI & RPI NextGen)
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSCORE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
     if (sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE) == 0) {
         sceUserServiceInitialize(nullptr);
     }
@@ -541,6 +543,7 @@ bool init() {
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
     sceNetInit();
     sceNetCtlInit();
+    ensure_installer_modules_loaded();
     return true;
 #else
     return true;

@@ -871,6 +871,7 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
     std::string archive_entry_name;
     bool archive_stored_direct = false;
     uint64_t archive_data_offset = 0;
+    std::vector<uint8_t> archive_head_cache;
     std::string archive_tag;
     std::vector<std::pair<std::string, uint64_t>> extra_archive_pkgs;
 
@@ -891,12 +892,13 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         archive_stream::ArchiveProbeResult ar = archive_stream::probe_remote_archive(clean_url, headers, wanted_entry);
         if (stop_flag_.load()) return;
         if (ar.ok && !ar.pkg_entries.empty()) {
-            const auto& primary = ar.pkg_entries[0];
+            auto& primary = ar.pkg_entries[0];
             meta = primary.pkg_meta;
             is_archive = true;
             archive_entry_name = primary.entry_name;
             archive_stored_direct = primary.is_stored_zip;
             archive_data_offset = primary.zip_data_offset;
+            archive_head_cache = std::move(primary.head_cache);
             archive_tag = archive_stream::archive_type_name(ar.type);
 
             if (wanted_entry.empty() && ar.pkg_entries.size() > 1) {
@@ -947,7 +949,8 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             meta.digest_hex,
             headers,
             archive_stored_direct,
-            archive_data_offset
+            archive_data_offset,
+            std::move(archive_head_cache)
         );
         via_proxy = true;
     } else {

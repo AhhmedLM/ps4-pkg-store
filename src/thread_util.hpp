@@ -13,7 +13,11 @@ namespace thread_util {
 // PS4's native default stack and never triggers the pthread_attr_t ABI mismatch.
 inline bool spawn_detached(std::function<void()> fn) {
     try {
-        std::thread(std::move(fn)).detach();
+        std::thread([f = std::move(fn)]() {
+            try {
+                if (f) f();
+            } catch (...) {}
+        }).detach();
         return true;
     } catch (...) {
         return false;
@@ -31,7 +35,11 @@ public:
     bool start(std::function<void()> fn) {
         join();
         try {
-            th_ = std::thread(std::move(fn));
+            th_ = std::thread([f = std::move(fn)]() {
+                try {
+                    if (f) f();
+                } catch (...) {}
+            });
             return true;
         } catch (...) {
             return false;

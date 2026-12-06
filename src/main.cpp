@@ -18,6 +18,13 @@
 #if defined(__PS4__) || defined(__ORBIS__)
 #include <orbis/SystemService.h>
 #include <orbis/Sysmodule.h>
+
+extern "C" {
+// Give PS4 libc a generous 512 MB dynamic heap so SDL2 + Piglet + libcurl/mbedTLS +
+// libarchive/liblzma (7z/RAR5 dictionaries) NEVER hit OOM and terminate the app!
+size_t sceLibcHeapSize = 512 * 1024 * 1024;
+unsigned int sceLibcHeapExtendedAlloc = 1;
+}
 #endif
 
 namespace {
