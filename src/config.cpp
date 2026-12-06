@@ -222,15 +222,37 @@ bool save(const AppConfig& cfg) {
 }
 
 bool get_disk_space(const std::string& path, uint64_t& free_bytes, uint64_t& total_bytes) {
-    struct statvfs st;
-    if (statvfs(path.c_str(), &st) != 0) {
+    struct statvfs st{};
+    int rc = statvfs(path.c_str(), &st);
+#if defined(__PS4__) || defined(__ORBIS__)
+    if (rc != 0) {
+        std::memset(&st, 0, sizeof(st));
+        rc = statvfs("/data", &st);
+    }
+#endif
+    if (rc != 0) {
         free_bytes = 0;
         total_bytes = 0;
         return false;
     }
-    uint64_t bsize = st.f_frsize ? static_cast<uint64_t>(st.f_frsize) : static_cast<uint64_t>(st.f_bsize);
-    free_bytes = static_cast<uint64_t>(st.f_bavail) * bsize;
-    total_bytes = static_cast<uint64_t>(st.f_blocks) * bsize;
+    uint64_t bsize = static_cast<uint64_t>(st.f_frsize);
+    if (bsize == 0 || bsize > (1024ULL * 1024ULL)) {
+        bsize = static_cast<uint64_t>(st.f_bsize);
+    }
+    if (bsize == 0 || bsize > (1024ULL * 1024ULL)) {
+        bsize = 4096ULL;
+    }
+    uint64_t fb = static_cast<uint64_t>(st.f_bavail) * bsize;
+    uint64_t tb = static_cast<uint64_t>(st.f_blocks) * bsize;
+    // Sanity guard against OpenOrbis statvfs struct layout mismatch (> 32 TB is impossible on PS4)
+    constexpr uint64_t kMaxSaneBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (fb > kMaxSaneBytes || tb > kMaxSaneBytes) {
+        free_bytes = 0;
+        total_bytes = 0;
+        return false;
+    }
+    free_bytes = fb;
+    total_bytes = tb;
     return true;
 }
 

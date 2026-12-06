@@ -278,7 +278,9 @@ void ensure_installer_modules_loaded() {
     g_installer_tried = true;
 
     // Load internal sysmodules via official Orbis Sysmodule API (NEVER sceKernelLoadStartModule on /system/common/lib!)
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
+    if (sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE) == 0) {
+        sceUserServiceInitialize(nullptr);
+    }
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NP_COMMON);
@@ -826,7 +828,7 @@ StreamInstallResult register_and_start_stream(
         user_id = 0x10000000;
     }
 
-    auto try_register = [&](uint32_t opt_flags, BgftTaskId& out_id) -> int32_t {
+    auto try_register = [&](uint32_t opt_flags, bool force_debug_pkg, BgftTaskId& out_id) -> int32_t {
         BgftDownloadParam params{};
         params.userId = user_id;
         params.entitlementType = 5;
@@ -844,7 +846,7 @@ StreamInstallResult register_and_start_stream(
         params.packageSize = meta.effective_size();
 
         out_id = -1;
-        if (meta.is_patch) {
+        if (meta.is_patch || force_debug_pkg) {
             return sceBgftServiceIntDebugDownloadRegisterPkg(&params, &out_id);
         }
         return sceBgftServiceIntDownloadRegisterTask(&params, &out_id);
@@ -859,28 +861,36 @@ StreamInstallResult register_and_start_stream(
         }
     }
 
+    constexpr int32_t BGFT_ERR_CONFLICT = static_cast<int32_t>(0x80990015);
     BgftTaskId task_id = -1;
-    uint32_t base_opts = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM | BGFT_TASK_OPT_FORCE_UPDATE;
-    int32_t rc = try_register(base_opts, task_id);
+    // Standard BGFT option (matching flatz RPI & RPI NextGen — FORCE_UPDATE 0x8 triggers 0x80990015!)
+    uint32_t base_opts = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+    int32_t rc = try_register(base_opts, false, task_id);
 
-    if (rc == BGFT_ERR_ALREADY_INSTALLED) {
+    // If BGFT returned 0x80990015 or 0x80990088 (already installed / overwrite conflict),
+    // first retry with sceBgftServiceIntDebugDownloadRegisterPkg which permits in-place updates!
+    if ((rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) && !meta.is_patch) {
+        rc = try_register(base_opts, true, task_id);
+    }
+
+    if (rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) {
         // Seamlessly remove ONLY the conflicting old patch/DLC/app binary (save data is NEVER touched)
         // so installing a newer version or update never requires manually deleting the old one!
         if (meta.is_patch && g_appinst_ready && !meta.title_id.empty()) {
             sceAppInstUtilAppUnInstallPat(meta.title_id.c_str());
-            rc = try_register(base_opts, task_id);
+            rc = try_register(base_opts, true, task_id);
         } else if (meta.content_type == 0x1B && g_appinst_ready &&
                    meta.content_id.size() >= 36 && !meta.title_id.empty()) {
             std::string label = meta.content_id.substr(20, 16);
             sceAppInstUtilAppUnInstallAddcont(meta.title_id.c_str(), label.c_str());
-            rc = try_register(base_opts, task_id);
+            rc = try_register(base_opts, false, task_id);
         } else if (!meta.is_patch && g_appinst_ready &&
                    !meta.title_id.empty() && meta.title_id != "PKGS00001") {
             sceAppInstUtilAppUnInstall(meta.title_id.c_str());
-            rc = try_register(base_opts, task_id);
+            rc = try_register(base_opts, false, task_id);
         }
 
-        if (rc == BGFT_ERR_ALREADY_INSTALLED) {
+        if (rc == BGFT_ERR_ALREADY_INSTALLED && meta.title_id != "PKGS00001") {
             res.ok = true;
             res.already_installed = true;
             res.task_id = -1;
@@ -1080,7 +1090,8 @@ InstallResult install_local_pkg(
     std::string title = display_title.empty() ? meta.title_id : display_title;
 
     // Prefer native BGFT local storage registration (supports progress & XMB integration)
-    if (g_bgft_ready) {
+    // For self-update (PKGS00001), skip straight to AppInstUtil which overwrites the running app in-place cleanly.
+    if (g_bgft_ready && meta.title_id != "PKGS00001") {
         BgftDownloadParamEx param_ex{};
         param_ex.params.userId = user_id;
         param_ex.params.entitlementType = 5;
@@ -1089,7 +1100,7 @@ InstallResult install_local_pkg(
         param_ex.params.contentName = title.c_str();
         param_ex.params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
         param_ex.params.skuId = "";
-        param_ex.params.option = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM | BGFT_TASK_OPT_FORCE_UPDATE;
+        param_ex.params.option = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
         param_ex.params.playgoScenarioId = "0";
         param_ex.params.releaseDate = "";
         param_ex.params.packageType = meta.package_type_str.c_str();

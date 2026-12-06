@@ -1016,11 +1016,31 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             stream_proxy_.unregister_stream(task_id);
             push_toast(cfg_.is_arabic() ? ("مثبّت مسبقاً: " + title) : ("Already installed: " + title));
         } else if (!sres.ok) {
-            it->state = TaskState::Error;
-            it->error_message = sres.message;
-            it->bgft_task_id = -1;
+            bool is_self_update_conflict =
+                (meta.title_id == "PKGS00001") &&
+                (sres.error_code == static_cast<int32_t>(0x80990015) ||
+                 sres.error_code == static_cast<int32_t>(0x80990088));
             stream_proxy_.unregister_stream(task_id);
-            push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
+            it->bgft_task_id = -1;
+
+            if (is_self_update_conflict) {
+                // PS4 BGFT may refuse to overwrite the currently running foreground app;
+                // fall back cleanly to downloading the small ~10 MB update PKG and installing via AppInstUtil!
+                config::ensure_dir(cfg_.download_dir);
+                it->stream_mode = false;
+                it->part_path = cfg_.download_dir + "/" + it->id + ".pkg.part";
+                it->final_path = cfg_.download_dir + "/" + it->id + ".pkg";
+                it->state = TaskState::Queued;
+                it->error_message.clear();
+                cv_.notify_all();
+                push_toast(cfg_.is_arabic()
+                    ? ("جاري تنزيل وتثبيت التحديث مباشرة: " + title)
+                    : ("Downloading & applying self-update: " + title));
+            } else {
+                it->state = TaskState::Error;
+                it->error_message = sres.message;
+                push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
+            }
         } else {
             it->bgft_task_id = sres.task_id;
             it->bgft_seen_active = false;
