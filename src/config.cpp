@@ -1,13 +1,20 @@
 #include "config.hpp"
 #include "../third_party/json.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+
+#if defined(__PS4__) || defined(__ORBIS__)
+extern "C" int ps4_kernel_fstatfs(int fd, void* result) __asm__("_fstatfs");
+#endif
 
 using json = nlohmann::json;
 
@@ -222,14 +229,51 @@ bool save(const AppConfig& cfg) {
 }
 
 bool get_disk_space(const std::string& path, uint64_t& free_bytes, uint64_t& total_bytes) {
+#if defined(__PS4__) || defined(__ORBIS__)
+    // OpenOrbis libc statvfs is an unpopulated stub; read the FreeBSD/Orbis kernel
+    // statfs prefix directly via _fstatfs (proven in PS4-Games-Installer).
+    auto query_ps4_path = [&](const char* p) -> bool {
+        int fd = ::open(p, O_RDONLY);
+        if (fd < 0) return false;
+        std::array<uint64_t, 512> raw{};
+        int rc = ps4_kernel_fstatfs(fd, raw.data());
+        ::close(fd);
+        if (rc != 0) return false;
+
+        struct OrbisStatfsPrefix {
+            uint32_t version;
+            uint32_t type;
+            uint64_t flags;
+            uint64_t blockSize;
+            uint64_t ioSize;
+            uint64_t blocks;
+            uint64_t freeBlocks;
+            int64_t availableBlocks;
+        } info{};
+        static_assert(offsetof(OrbisStatfsPrefix, blockSize) == 16 &&
+                      offsetof(OrbisStatfsPrefix, availableBlocks) == 48,
+                      "Orbis kernel statfs prefix ABI");
+        std::memcpy(&info, raw.data(), sizeof(info));
+        if (info.blockSize == 0 || info.availableBlocks < 0 || info.blocks == 0) return false;
+        constexpr uint64_t kMaxSaneBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (static_cast<uint64_t>(info.availableBlocks) > kMaxSaneBytes / info.blockSize ||
+            info.blocks > kMaxSaneBytes / info.blockSize) {
+            return false;
+        }
+        free_bytes = static_cast<uint64_t>(info.availableBlocks) * info.blockSize;
+        total_bytes = info.blocks * info.blockSize;
+        return true;
+    };
+
+    if (!path.empty() && query_ps4_path(path.c_str())) return true;
+    if (query_ps4_path("/user")) return true;
+    if (query_ps4_path("/data")) return true;
+    free_bytes = 0;
+    total_bytes = 0;
+    return false;
+#else
     struct statvfs st{};
     int rc = statvfs(path.c_str(), &st);
-#if defined(__PS4__) || defined(__ORBIS__)
-    if (rc != 0) {
-        std::memset(&st, 0, sizeof(st));
-        rc = statvfs("/data", &st);
-    }
-#endif
     if (rc != 0) {
         free_bytes = 0;
         total_bytes = 0;
@@ -244,7 +288,6 @@ bool get_disk_space(const std::string& path, uint64_t& free_bytes, uint64_t& tot
     }
     uint64_t fb = static_cast<uint64_t>(st.f_bavail) * bsize;
     uint64_t tb = static_cast<uint64_t>(st.f_blocks) * bsize;
-    // Sanity guard against OpenOrbis statvfs struct layout mismatch (> 32 TB is impossible on PS4)
     constexpr uint64_t kMaxSaneBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
     if (fb > kMaxSaneBytes || tb > kMaxSaneBytes) {
         free_bytes = 0;
@@ -254,6 +297,7 @@ bool get_disk_space(const std::string& path, uint64_t& free_bytes, uint64_t& tot
     free_bytes = fb;
     total_bytes = tb;
     return true;
+#endif
 }
 
 std::string format_bytes(uint64_t bytes) {

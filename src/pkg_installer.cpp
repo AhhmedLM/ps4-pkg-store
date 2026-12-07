@@ -19,14 +19,15 @@
 #include <vector>
 
 #if defined(__PS4__) || defined(__ORBIS__)
+#include <fcntl.h>
+#include <unistd.h>
+#include <libjbc.h>
 #include <orbis/Net.h>
 #include <orbis/NetCtl.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/SystemService.h>
 #include <orbis/UserService.h>
 #include <orbis/libkernel.h>
-
-extern "C" int32_t sceSysUtilSendSystemNotificationWithText(int32_t messageType, const char* message);
 
 // Exact LP64 (64-bit x86_64 Orbis) ABI definitions for libSceBgft.sprx.
 // Verified against cy33hc/ps4-ezremote-client and e1z0/PS4-Games-Installer.
@@ -271,6 +272,8 @@ size_t probe_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 #if defined(__PS4__) || defined(__ORBIS__)
+bool g_jbc_active = false;
+jbc_cred g_orig_cred{};
 bool g_net_ready = false;
 bool g_installer_tried = false;
 bool g_bgft_ready = false;
@@ -278,6 +281,26 @@ bool g_appinst_ready = false;
 void* g_bgft_heap = nullptr;
 std::mutex g_init_mtx;
 constexpr size_t BGFT_HEAP_SIZE = 1 * 1024 * 1024;
+
+bool is_ps4_jailbroken() {
+    int fd = ::open("/user/.pkgstore_jb", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return false;
+    ::close(fd);
+    ::unlink("/user/.pkgstore_jb");
+    return true;
+}
+
+int32_t get_foreground_user_id() {
+    int32_t user_id = 0;
+    if (sceUserServiceGetForegroundUser(&user_id) == 0 && user_id > 0) {
+        return user_id;
+    }
+    sceUserServiceInitialize(nullptr);
+    if (sceUserServiceGetForegroundUser(&user_id) == 0 && user_id > 0) {
+        return user_id;
+    }
+    return 0x10000000;
+}
 
 void ensure_installer_modules_loaded() {
     std::lock_guard<std::mutex> lk(g_init_mtx);
@@ -593,15 +616,48 @@ void shutdown_sim_tasks() {
 
 } // namespace
 
+bool jailbreak_init() {
+#if defined(__PS4__) || defined(__ORBIS__)
+    if (g_jbc_active || is_ps4_jailbroken()) {
+        return true;
+    }
+    if (jbc_get_cred(&g_orig_cred) != 0) {
+        return false;
+    }
+    jbc_cred elevated = g_orig_cred;
+    if (jbc_jailbreak_cred(&elevated) != 0) {
+        return false;
+    }
+    if (jbc_set_cred(&elevated) != 0) {
+        jbc_set_cred(&g_orig_cred);
+        return false;
+    }
+    g_jbc_active = true;
+    return is_ps4_jailbroken();
+#else
+    return true;
+#endif
+}
+
+void jailbreak_term() {
+#if defined(__PS4__) || defined(__ORBIS__)
+    if (g_jbc_active) {
+        jbc_set_cred(&g_orig_cred);
+        g_jbc_active = false;
+    }
+#endif
+}
+
 bool init() {
 #if defined(__PS4__) || defined(__ORBIS__)
-    if (g_net_ready) return true;
-    g_net_ready = true;
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
-    sceNetInit();
-    sceNetPoolCreate("pkg_store", 4 * 1024 * 1024, 0);
-    sceNetCtlInit();
+    if (!g_net_ready) {
+        g_net_ready = true;
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
+        sceNetInit();
+        sceNetPoolCreate("pkg_store", 4 * 1024 * 1024, 0);
+        sceNetCtlInit();
+    }
     ensure_installer_modules_loaded();
     return true;
 #else
@@ -627,6 +683,7 @@ void shutdown() {
         sceNetCtlTerm();
         g_net_ready = false;
     }
+    jailbreak_term();
 #else
     shutdown_sim_tasks();
 #endif
@@ -703,16 +760,23 @@ PkgMetadata parse_pkg_header(const uint8_t* hdr, size_t len, uint64_t fallback_t
 
 PkgMetadata inspect_pkg(const std::string& pkg_path) {
     PkgMetadata meta;
-    struct stat st{};
-    if (stat(pkg_path.c_str(), &st) != 0) {
+    FILE* fp = std::fopen(pkg_path.c_str(), "rb");
+    if (!fp) {
         meta.error = "File not found";
         return meta;
     }
-    uint64_t fsize = static_cast<uint64_t>(st.st_size);
-    if (fsize < 0x100) {
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        meta.error = "Failed to seek PKG file";
+        return meta;
+    }
+    off_t fsize_off = ftello(fp);
+    std::fclose(fp);
+    if (fsize_off < 0x100) {
         meta.error = "File too small to be a valid PS4 PKG";
         return meta;
     }
+    uint64_t fsize = static_cast<uint64_t>(fsize_off);
 
     std::ifstream ifs(pkg_path, std::ios::binary);
     if (!ifs.is_open()) {
@@ -885,10 +949,7 @@ StreamInstallResult register_and_start_stream(
         return res;
     }
 
-    int32_t user_id = 0;
-    if (sceUserServiceGetForegroundUser(&user_id) != 0) {
-        user_id = 0x10000000;
-    }
+    int32_t user_id = get_foreground_user_id();
 
     auto try_register = [&](uint32_t opt_flags, bool force_debug_pkg, BgftTaskId& out_id) -> int32_t {
         BgftDownloadParam params{};
@@ -1136,26 +1197,28 @@ InstallResult install_local_pkg(
     init();
     ensure_installer_modules_loaded();
 
-    int32_t user_id = 0;
-    if (sceUserServiceGetForegroundUser(&user_id) != 0) {
-        user_id = 0x10000000;
-    }
-
+    int32_t user_id = get_foreground_user_id();
     std::string title = display_title.empty() ? meta.title_id : display_title;
 
+    // BGFT runs in the PS4 system namespace where /data/... is mounted at /user/data/...
+    // (proven in both cy33hc/ps4-ezremote-client and e1z0/PS4-Games-Installer).
+    std::string storage_path = pkg_path;
+    if (storage_path.rfind("/data/", 0) == 0) {
+        storage_path = "/user" + storage_path;
+    }
+
     // Prefer native BGFT local storage registration (supports progress & XMB integration)
-    // For self-update (PKGS00001), skip straight to AppInstUtil which overwrites the running app in-place cleanly.
-    if (g_bgft_ready && meta.title_id != "PKGS00001") {
+    if (g_bgft_ready) {
         BgftDownloadParamEx param_ex{};
         param_ex.params.userId = user_id;
         param_ex.params.entitlementType = 5;
         param_ex.params.id = meta.content_id.c_str();
-        param_ex.params.contentUrl = pkg_path.c_str();
+        param_ex.params.contentUrl = storage_path.c_str();
         param_ex.params.contentExUrl = "";
         param_ex.params.contentName = title.c_str();
         param_ex.params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
         param_ex.params.skuId = "";
-        param_ex.params.option = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+        param_ex.params.option = BGFT_TASK_OPT_FORCE_UPDATE;
         param_ex.params.playgoScenarioId = "0";
         param_ex.params.releaseDate = "";
         param_ex.params.packageType = meta.package_type_str.c_str();
@@ -1163,8 +1226,20 @@ InstallResult install_local_pkg(
         param_ex.params.packageSize = meta.effective_size();
         param_ex.slot = 0;
 
+        constexpr int32_t BGFT_ERR_CONFLICT = static_cast<int32_t>(0x80990015);
         BgftTaskId task_id = -1;
         int32_t rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
+        if ((rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) &&
+            g_appinst_ready && !meta.title_id.empty() && meta.title_id != "PKGS00001") {
+            sceAppInstUtilAppUnInstall(meta.title_id.c_str());
+            task_id = -1;
+            rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
+        }
+        if (rc != 0) {
+            param_ex.params.option = BGFT_TASK_OPT_NONE;
+            task_id = -1;
+            rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
+        }
         if (rc == 0 && task_id >= 0) {
             rc = sceBgftServiceDownloadStartTask(task_id);
             if (rc == 0) {
@@ -1186,14 +1261,17 @@ InstallResult install_local_pkg(
                         return res;
                     }
                     int pct = 10;
+                    uint64_t len_tot = prog.lengthTotal > 0 ? prog.lengthTotal : prog.length;
+                    uint64_t xfer_tot = prog.transferredTotal > 0 ? prog.transferredTotal : prog.transferred;
                     if (prog.localCopyPercent > 0) {
                         pct = prog.localCopyPercent;
-                    } else if (prog.lengthTotal > 0) {
-                        pct = static_cast<int>((prog.transferredTotal * 100ULL) / prog.lengthTotal);
+                    } else if (len_tot > 0) {
+                        pct = static_cast<int>((xfer_tot * 100ULL) / len_tot);
                     }
                     if (pct > 99) pct = 99;
                     if (progress_cb) progress_cb(pct);
-                    if (prog.lengthTotal > 0 && prog.transferredTotal >= prog.lengthTotal && prog.localCopyPercent >= 100) {
+                    if (len_tot > 0 && xfer_tot >= len_tot &&
+                        (prog.localCopyPercent == 0 || prog.localCopyPercent >= 100)) {
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1212,7 +1290,10 @@ InstallResult install_local_pkg(
     // Fallback: Direct AppInstUtil local PKG install
     if (g_appinst_ready) {
         if (progress_cb) progress_cb(35);
-        int32_t rc = sceAppInstUtilAppInstallPkg(pkg_path.c_str(), nullptr);
+        int32_t rc = sceAppInstUtilAppInstallPkg(storage_path.c_str(), nullptr);
+        if (rc != 0 && storage_path != pkg_path) {
+            rc = sceAppInstUtilAppInstallPkg(pkg_path.c_str(), nullptr);
+        }
         if (rc == 0) {
             if (progress_cb) progress_cb(100);
             res.ok = true;
@@ -1247,7 +1328,13 @@ InstallResult install_local_pkg(
 
 void notify_system(const std::string& message) {
 #if defined(__PS4__) || defined(__ORBIS__)
-    sceSysUtilSendSystemNotificationWithText(222, message.c_str());
+    OrbisNotificationRequest req{};
+    req.type = OrbisNotificationRequestType::NotificationRequest;
+    req.unk3 = 0;
+    req.useIconImageUri = 0;
+    req.targetId = -1;
+    std::snprintf(req.message, sizeof(req.message), "%s", message.c_str());
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 #else
     std::fprintf(stderr, "[PS4-NOTIFY] %s\n", message.c_str());
 #endif

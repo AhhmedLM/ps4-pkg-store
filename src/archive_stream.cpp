@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -644,6 +645,7 @@ bool RollingStreamBuffer::write(const uint8_t* data, size_t len) {
         while (done < take) {
             ssize_t w = ::pwrite(blk.fd, data + pos + done, take - done,
                                  static_cast<off_t>(block_off + done));
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) {
                 error_ = "Rolling cache pwrite failed (storage full?)";
                 failed_ = true;
@@ -707,7 +709,10 @@ ssize_t RollingStreamBuffer::read_at(uint64_t offset, uint8_t* dst, size_t len) 
     if (take > 65536) take = 65536;
     if (take == 0) return 0;
 
-    ssize_t rd = ::pread(blocks_[block_idx].fd, dst, take, static_cast<off_t>(block_off));
+    ssize_t rd = -1;
+    do {
+        rd = ::pread(blocks_[block_idx].fd, dst, take, static_cast<off_t>(block_off));
+    } while (rd < 0 && errno == EINTR);
     if (rd <= 0) return -1;
 
     uint64_t read_end = offset + static_cast<uint64_t>(rd);

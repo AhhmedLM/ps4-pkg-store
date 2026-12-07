@@ -5,10 +5,38 @@
 #include "../third_party/qrcodegen.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 
 namespace {
+
+enum FontFileIdx {
+    FF_REG = 0,
+    FF_MED = 1,
+    FF_BOLD = 2,
+    FF_EXB = 3,
+    FF_COUNT = 4
+};
+
+std::array<std::vector<uint8_t>, FF_COUNT> g_font_ram;
+bool g_fonts_preloaded = false;
+
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    out.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return !out.empty();
+}
+
+TTF_Font* open_ram_font(FontFileIdx idx, int pt_size) {
+    const auto& buf = g_font_ram[idx];
+    if (buf.empty()) return nullptr;
+    SDL_RWops* rw = SDL_RWFromConstMem(buf.data(), static_cast<int>(buf.size()));
+    if (!rw) return nullptr;
+    return TTF_OpenFontRW(rw, 1, pt_size);
+}
 
 inline void set_color(SDL_Renderer* r, SDL_Color c) {
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
@@ -56,21 +84,31 @@ AppUI::~AppUI() {
     shutdown();
 }
 
+bool AppUI::preload_fonts_into_ram(const std::string& assets_dir) {
+    if (g_fonts_preloaded) return true;
+    if (!read_file_bytes(assets_dir + "/fonts/Tajawal-Regular.ttf",   g_font_ram[FF_REG]))  return false;
+    if (!read_file_bytes(assets_dir + "/fonts/Tajawal-Medium.ttf",    g_font_ram[FF_MED]))  return false;
+    if (!read_file_bytes(assets_dir + "/fonts/Tajawal-Bold.ttf",      g_font_ram[FF_BOLD])) return false;
+    if (!read_file_bytes(assets_dir + "/fonts/Tajawal-ExtraBold.ttf", g_font_ram[FF_EXB]))  return false;
+    g_fonts_preloaded = true;
+    return true;
+}
+
 bool AppUI::init(SDL_Renderer* renderer, const std::string& assets_dir) {
     r_ = renderer;
     SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
 
-    std::string reg_path  = assets_dir + "/fonts/Tajawal-Regular.ttf";
-    std::string med_path  = assets_dir + "/fonts/Tajawal-Medium.ttf";
-    std::string bold_path = assets_dir + "/fonts/Tajawal-Bold.ttf";
-    std::string exb_path  = assets_dir + "/fonts/Tajawal-ExtraBold.ttf";
+    if (!preload_fonts_into_ram(assets_dir)) {
+        std::fprintf(stderr, "Failed to preload Tajawal fonts from %s\n", assets_dir.c_str());
+        return false;
+    }
 
-    fonts_[F_XS]    = TTF_OpenFont(reg_path.c_str(),  theme::FONT_XS);
-    fonts_[F_SM]    = TTF_OpenFont(med_path.c_str(),  theme::FONT_SM);
-    fonts_[F_MD]    = TTF_OpenFont(bold_path.c_str(), theme::FONT_MD);
-    fonts_[F_LG]    = TTF_OpenFont(bold_path.c_str(), theme::FONT_LG);
-    fonts_[F_XL]    = TTF_OpenFont(exb_path.c_str(),  theme::FONT_XL);
-    fonts_[F_TITLE] = TTF_OpenFont(exb_path.c_str(),  theme::FONT_TITLE);
+    fonts_[F_XS]    = open_ram_font(FF_REG,  theme::FONT_XS);
+    fonts_[F_SM]    = open_ram_font(FF_MED,  theme::FONT_SM);
+    fonts_[F_MD]    = open_ram_font(FF_BOLD, theme::FONT_MD);
+    fonts_[F_LG]    = open_ram_font(FF_BOLD, theme::FONT_LG);
+    fonts_[F_XL]    = open_ram_font(FF_EXB,  theme::FONT_XL);
+    fonts_[F_TITLE] = open_ram_font(FF_EXB,  theme::FONT_TITLE);
 
     for (int i = 0; i < F_COUNT; ++i) {
         if (!fonts_[i]) {

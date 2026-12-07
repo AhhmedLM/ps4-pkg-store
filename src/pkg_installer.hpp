@@ -56,7 +56,12 @@ struct StreamProgress {
 
 namespace pkg_installer {
 
-// Initialize PS4 system modules (Net + NetCtl). Safe to call once at startup.
+// Elevates PS4 homebrew credentials & escapes /mnt/sandbox via libjbc (no-op on host Linux).
+// Call AFTER reading/preloading /app0 assets and BEFORE config::load() / BGFT init.
+bool jailbreak_init();
+void jailbreak_term();
+
+// Initialize PS4 system modules (Net + NetCtl + AppInstUtil + BGFT). Safe to call once at startup.
 bool init();
 void shutdown();
 

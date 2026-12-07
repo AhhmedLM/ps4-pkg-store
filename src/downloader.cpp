@@ -40,14 +40,19 @@ TaskState task_state_from_string(const std::string& s) {
 namespace {
 
 uint64_t get_file_size(const std::string& path) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0) return 0;
-    return static_cast<uint64_t>(st.st_size);
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return 0;
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return 0;
+    }
+    off_t sz = ftello(fp);
+    std::fclose(fp);
+    return (sz > 0) ? static_cast<uint64_t>(sz) : 0;
 }
 
 bool file_exists(const std::string& path) {
-    struct stat st{};
-    return stat(path.c_str(), &st) == 0;
+    return ::access(path.c_str(), F_OK) == 0;
 }
 
 int64_t now_epoch() {

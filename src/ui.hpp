@@ -29,6 +29,9 @@ public:
     AppUI(AppConfig& cfg, CatalogManager& catalog, DownloadManager& dl, WebBridgeServer& bridge, LanShareManager& lan);
     ~AppUI();
 
+    // Preloads bundled .ttf font files into RAM before libjbc escapes the /app0 sandbox root.
+    static bool preload_fonts_into_ram(const std::string& assets_dir);
+
     bool init(SDL_Renderer* renderer, const std::string& assets_dir);
     void shutdown();
 

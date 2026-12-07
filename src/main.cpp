@@ -19,6 +19,7 @@
 #if defined(__PS4__) || defined(__ORBIS__)
 #include <orbis/SystemService.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/libkernel.h>
 
 extern "C" {
 // Give PS4 libc a generous 512 MB dynamic heap so SDL2 + Piglet + libcurl/mbedTLS +
@@ -29,6 +30,17 @@ unsigned int sceLibcHeapExtendedAlloc = 1;
 #endif
 
 namespace {
+
+#if defined(__PS4__) || defined(__ORBIS__)
+[[noreturn]] void ps4_shell_exit() {
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    pkg_installer::shutdown();
+    sceSystemServiceLoadExec("exit", nullptr);
+    for (;;) {
+        sceKernelUsleep(1000000);
+    }
+}
+#endif
 
 #if !defined(__PS4__) && !defined(__ORBIS__)
 void save_renderer_bmp(SDL_Renderer* r, const std::string& path) {
@@ -49,21 +61,42 @@ int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 
-    // Match ezRemote Client startup order: initialize PS4 sysmodules, Net pool, AppInstUtil,
-    // and BGFT BEFORE SDL_Init / curl_global_init!
-    pkg_installer::init();
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+#if defined(__PS4__) || defined(__ORBIS__)
+    // 1. Pre-load UI/input sysmodules before SDL2 so zero NIDs can ever be unresolved
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_PAD);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_AUDIOOUT);
+#endif
+
+    // 2. Preload /app0/assets/fonts/Tajawal-*.ttf into RAM BEFORE libjbc changes filesystem root!
+    std::string initial_assets_dir = config::resolve_assets_dir();
+    AppUI::preload_fonts_into_ram(initial_assets_dir);
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+#if defined(__PS4__) || defined(__ORBIS__)
+        ps4_shell_exit();
+#else
         return 1;
+#endif
     }
 
     if (TTF_Init() != 0) {
         std::fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());
         SDL_Quit();
+#if defined(__PS4__) || defined(__ORBIS__)
+        ps4_shell_exit();
+#else
         return 1;
+#endif
     }
+
+    // 3. Escape PS4 /mnt/sandbox via libjbc (sets prison0 + rootvnode + elevated sceProcType/sonyCred)
+    //    and initialize Net, NetPool, AppInstUtil, and BGFT with elevated homebrew credentials!
+    pkg_installer::jailbreak_init();
+    pkg_installer::init();
+    curl_global_init(CURL_GLOBAL_DEFAULT);
 
     std::string preview_dir;
 #if !defined(__PS4__) && !defined(__ORBIS__)
@@ -91,7 +124,11 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         TTF_Quit();
         SDL_Quit();
+#if defined(__PS4__) || defined(__ORBIS__)
+        ps4_shell_exit();
+#else
         return 1;
+#endif
     }
 
     SDL_Renderer* renderer = SDL_CreateRenderer(
@@ -105,7 +142,11 @@ int main(int argc, char* argv[]) {
         SDL_DestroyWindow(window);
         TTF_Quit();
         SDL_Quit();
+#if defined(__PS4__) || defined(__ORBIS__)
+        ps4_shell_exit();
+#else
         return 1;
+#endif
     }
 
     SDL_RenderSetLogicalSize(renderer, theme::SCREEN_W, theme::SCREEN_H);
@@ -113,7 +154,7 @@ int main(int argc, char* argv[]) {
     SDL_RenderClear(renderer);
     SDL_RenderPresent(renderer);
 
-    // Load config, catalog, persistent resumable download manager, LAN P2P share, and Web Bridge
+    // 4. Load config on real /data/ps4_pkg_store, start DownloadManager, StreamProxy, LAN share & Web Bridge
     AppConfig cfg = config::load();
     CatalogManager catalog(cfg.data_dir);
     DownloadManager dl(cfg);
@@ -126,7 +167,7 @@ int main(int argc, char* argv[]) {
     catalog.fetch_async(cfg.active_source_url(), cfg.active_source_name());
 
     AppUI ui(cfg, catalog, dl, bridge, lan);
-    if (!ui.init(renderer, config::resolve_assets_dir())) {
+    if (!ui.init(renderer, initial_assets_dir)) {
         std::fprintf(stderr, "UI init failed (check assets/fonts/Tajawal-*.ttf)\n");
         bridge.stop();
         lan.stop();
@@ -135,7 +176,11 @@ int main(int argc, char* argv[]) {
         SDL_DestroyWindow(window);
         TTF_Quit();
         SDL_Quit();
+#if defined(__PS4__) || defined(__ORBIS__)
+        ps4_shell_exit();
+#else
         return 1;
+#endif
     }
 
 #if !defined(__PS4__) && !defined(__ORBIS__)
@@ -229,7 +274,11 @@ int main(int argc, char* argv[]) {
     SDL_DestroyWindow(window);
     TTF_Quit();
     SDL_Quit();
-    pkg_installer::shutdown();
     curl_global_cleanup();
+#if defined(__PS4__) || defined(__ORBIS__)
+    ps4_shell_exit();
+#else
+    pkg_installer::shutdown();
     return 0;
+#endif
 }

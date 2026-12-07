@@ -1,6 +1,6 @@
 TITLE       := PS4 PKG Store
 VERSION     := 01.00
-APP_VER     := 01.50
+APP_VER     := 01.51
 TITLE_ID    := PKGS00001
 CONTENT_ID  := IV0000-PKGS00001_00-PS4PKGSTORE00001
 PKG_OUT     := PS4_PKG_Store.pkg
@@ -81,11 +81,11 @@ PS4_CXXFLAGS := --target=x86_64-pc-freebsd12-elf -std=c++17 -O2 -fPIC -funwind-t
 
 PS4_LIBS := \
 	-L$(TOOLCHAIN)/lib -L$(TOOLCHAIN)/usr/lib \
-	-lSDL2_ttf -lfreetype third_party/ps4_libs/libarchive.a third_party/ps4_libs/liblzma.a -lbz2 -lpng16 -lz \
+	-lSDL2_ttf -lfreetype third_party/ps4_libs/libarchive.a third_party/ps4_libs/liblzma.a third_party/ps4_libs/libjbc.a -lbz2 -lpng16 -lz \
 	-lSDL2 -lsamplerate \
 	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz \
 	-lSceUserService -lSceAudioOut -lScePad \
-	-lSceSysmodule -lSceSystemService -lSceSysUtil \
+	-lSceSysmodule -lSceSystemService \
 	-lSceAppInstUtil -lSceBgft \
 	-lSceNet -lSceNetCtl -lScePigletv2VSH \
 	-lm -lpthread -lc++ -lc++abi -lc -lclang_rt.builtins-x86_64 -lkernel -lSceLibcInternal

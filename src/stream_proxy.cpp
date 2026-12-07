@@ -8,6 +8,7 @@
 #include <vector>
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -35,6 +36,7 @@ bool send_all(int fd, const void* data, size_t len) {
 #endif
     while (sent < len) {
         ssize_t n = send(fd, ptr + sent, len - sent, flags);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -92,6 +94,7 @@ bool read_http_headers(
     size_t header_end = std::string::npos;
     while (raw.size() < 16384) {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         raw.append(buf, static_cast<size_t>(n));
         header_end = raw.find("\r\n\r\n");
