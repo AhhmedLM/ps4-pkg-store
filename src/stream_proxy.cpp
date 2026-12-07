@@ -18,6 +18,7 @@
 #include <sstream>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using json = nlohmann::json;
@@ -426,7 +427,7 @@ bool StreamProxy::start(int preferred_port) {
             }
             listen_fd_ = fd;
             running_.store(true);
-            accept_thread_ = std::thread(&StreamProxy::accept_loop, this);
+            accept_thread_.start([this]() { accept_loop(); }, "pkgstore-pxy");
             return true;
         }
         close(fd);
@@ -444,10 +445,31 @@ void StreamProxy::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+
+    // Abort all rolling archive sessions first so blocked HTTP handlers exit immediately
+    std::vector<std::shared_ptr<archive_stream::ArchiveRollingSession>> sessions;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& [id, ent] : entries_) {
+            if (ent.rolling_session) {
+                sessions.push_back(std::move(ent.rolling_session));
+            }
+        }
+        entries_.clear();
+    }
+    for (auto& s : sessions) {
+        if (s) s->stop();
+    }
+
     // Give active worker threads a brief window to notice running_ == false and exit
-    for (int i = 0; i < 40 && active_workers_.load() > 0; ++i) {
+    for (int i = 0; i < 60 && active_workers_.load() > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+}
+
+void StreamProxy::set_cache_dir(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    cache_dir_ = dir;
 }
 
 std::string StreamProxy::base_url() const {
@@ -457,6 +479,10 @@ std::string StreamProxy::base_url() const {
     std::string host = "127.0.0.1";
 #endif
     return "http://" + host + ":" + std::to_string(port_.load());
+}
+
+std::string StreamProxy::local_loopback_base_url() const {
+    return "http://127.0.0.1:" + std::to_string(port_.load());
 }
 
 std::string StreamProxy::register_stream(
@@ -473,8 +499,8 @@ std::string StreamProxy::register_stream(
     bool via_proxy = !(prefer_direct_http && is_plain_http && headers.empty());
     if (out_via_proxy) *out_via_proxy = via_proxy;
 
-    std::string base = base_url();
-    std::string piece_url = via_proxy ? (base + "/stream/" + id + ".pkg") : upstream_url;
+    std::string loopback = local_loopback_base_url();
+    std::string piece_url = via_proxy ? (loopback + "/stream/" + id + ".pkg") : upstream_url;
     std::string digest = (digest_hex.size() == 64) ? digest_hex : std::string(64, '0');
 
     json manifest = {
@@ -498,12 +524,18 @@ std::string StreamProxy::register_stream(
     entry.manifest_json = manifest.dump();
     entry.via_proxy = via_proxy;
 
+    std::shared_ptr<archive_stream::ArchiveRollingSession> old_session;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(id);
+        if (it != entries_.end()) {
+            old_session = std::move(it->second.rolling_session);
+        }
         entries_[id] = std::move(entry);
     }
+    if (old_session) old_session->stop();
 
-    return base + "/manifest/" + id + ".json";
+    return piece_url;
 }
 
 std::string StreamProxy::register_archive_stream(
@@ -516,10 +548,11 @@ std::string StreamProxy::register_archive_stream(
     const std::map<std::string, std::string>& headers,
     bool stored_direct,
     uint64_t data_offset,
-    std::vector<uint8_t> head_cache
+    std::vector<uint8_t> head_cache,
+    bool start_session_now
 ) {
-    std::string base = base_url();
-    std::string piece_url = base + "/stream/" + id + ".pkg";
+    std::string loopback = local_loopback_base_url();
+    std::string piece_url = loopback + "/stream/" + id + ".pkg";
     std::string digest = (digest_hex.size() == 64) ? digest_hex : std::string(64, '0');
 
     json manifest = {
@@ -533,6 +566,12 @@ std::string StreamProxy::register_archive_stream(
             {"hashValue", "0000000000000000000000000000000000000000"}
         }})}
     };
+
+    std::string cdir;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        cdir = cache_dir_;
+    }
 
     StreamEntry entry;
     entry.id = id;
@@ -548,12 +587,25 @@ std::string StreamProxy::register_archive_stream(
     entry.archive_data_offset = data_offset;
     entry.archive_head_cache = std::move(head_cache);
 
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        entries_[id] = std::move(entry);
+    if (!stored_direct && start_session_now && !cdir.empty()) {
+        auto sess = std::make_shared<archive_stream::ArchiveRollingSession>();
+        if (sess->start(cdir, id, archive_url, headers, entry_name)) {
+            entry.rolling_session = std::move(sess);
+        }
     }
 
-    return base + "/manifest/" + id + ".json";
+    std::shared_ptr<archive_stream::ArchiveRollingSession> old_session;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(id);
+        if (it != entries_.end()) {
+            old_session = std::move(it->second.rolling_session);
+        }
+        entries_[id] = std::move(entry);
+    }
+    if (old_session) old_session->stop();
+
+    return piece_url;
 }
 
 std::string StreamProxy::register_local_file(
@@ -569,17 +621,31 @@ std::string StreamProxy::register_local_file(
     entry.package_size = file_size;
     entry.via_proxy = false;
 
+    std::shared_ptr<archive_stream::ArchiveRollingSession> old_session;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(id);
+        if (it != entries_.end()) {
+            old_session = std::move(it->second.rolling_session);
+        }
         entries_[id] = std::move(entry);
     }
+    if (old_session) old_session->stop();
 
     return base_url() + "/local-pkg/" + id + ".pkg";
 }
 
 void StreamProxy::unregister_stream(const std::string& id) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    entries_.erase(id);
+    std::shared_ptr<archive_stream::ArchiveRollingSession> old_session;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(id);
+        if (it != entries_.end()) {
+            old_session = std::move(it->second.rolling_session);
+            entries_.erase(it);
+        }
+    }
+    if (old_session) old_session->stop();
 }
 
 bool StreamProxy::has_stream(const std::string& id) const {
@@ -962,7 +1028,7 @@ void StreamProxy::serve_archive_stream(
     }
 
     // Fast path: serve BGFT header Range probes (e.g. 0-4095 / 0-65535) instantly from RAM
-    // without re-opening libarchive/liblzma!
+    // without waiting for rolling extraction!
     if (!entry.archive_head_cache.empty() &&
         req_start < entry.archive_head_cache.size() &&
         req_end < entry.archive_head_cache.size()) {
@@ -972,7 +1038,89 @@ void StreamProxy::serve_archive_stream(
         return;
     }
 
-    // Serialize heavy LZMA2/RAR5 decompression so concurrent BGFT connections never OOM PS4!
+    // Primary path (ezRemote Client SplitFile pattern): read from the single linear
+    // ArchiveRollingSession so BGFT can seek/re-read without ever restarting LZMA2/RAR5/Deflate!
+    std::shared_ptr<archive_stream::ArchiveRollingSession> session = entry.rolling_session;
+    if (!session) {
+        std::string cdir;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            cdir = cache_dir_;
+            auto it = entries_.find(entry.id);
+            if (it != entries_.end()) {
+                if (!it->second.rolling_session && !cdir.empty()) {
+                    auto sess = std::make_shared<archive_stream::ArchiveRollingSession>();
+                    if (sess->start(cdir, entry.id, entry.upstream_url, entry.custom_headers, entry.archive_entry_name)) {
+                        it->second.rolling_session = sess;
+                    }
+                }
+                session = it->second.rolling_session;
+            }
+        }
+    }
+
+    if (session) {
+        std::vector<uint8_t> buf(65536);
+        uint64_t cur_off = req_start;
+        uint64_t remaining = send_len;
+        bool ok = true;
+
+        while (running_.load() && remaining > 0) {
+            size_t to_read = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
+            ssize_t rd = session->read_at(cur_off, buf.data(), to_read);
+            if (rd < 0) {
+                ok = false;
+                break;
+            }
+            if (rd == 0) {
+                break; // EOF
+            }
+            if (!send_headers_once()) {
+                ok = false;
+                break;
+            }
+            if (!send_all(client_fd, buf.data(), static_cast<size_t>(rd))) {
+                ok = false;
+                break;
+            }
+            cur_off += static_cast<uint64_t>(rd);
+            remaining -= static_cast<uint64_t>(rd);
+
+            window += static_cast<uint64_t>(rd);
+            auto now = std::chrono::steady_clock::now();
+            double dt = std::chrono::duration<double>(now - last_tick).count();
+            if (dt >= 0.25) {
+                double bps = static_cast<double>(window) / dt;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    auto it = entries_.find(entry.id);
+                    if (it != entries_.end()) {
+                        it->second.bytes_streamed += window;
+                        it->second.speed_bps = bps;
+                    }
+                }
+                window = 0;
+                last_tick = now;
+            }
+        }
+
+        if (window > 0) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = entries_.find(entry.id);
+            if (it != entries_.end()) {
+                it->second.bytes_streamed += window;
+            }
+        }
+
+        if (!ok && !headers_sent) {
+            std::string serr = session->last_error();
+            send_simple_response(client_fd, 502, "Bad Gateway", "text/plain",
+                                 serr.empty() ? "Archive rolling stream failed" : serr);
+        }
+        return;
+    }
+
+    // Fallback when cache_dir_ is unset: serialized in-RAM extraction
     std::lock_guard<std::mutex> dec_lk(archive_decode_mtx_);
 
     std::string stream_err;

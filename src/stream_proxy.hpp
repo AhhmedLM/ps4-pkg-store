@@ -1,13 +1,19 @@
 #pragma once
 
+#include "thread_util.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace archive_stream {
+class ArchiveRollingSession;
+}
 
 struct StreamStats {
     uint64_t bytes_streamed = 0;
@@ -29,15 +35,17 @@ struct StreamEntry {
     bool archive_stored_direct = false;
     uint64_t archive_data_offset = 0;
     std::vector<uint8_t> archive_head_cache;
+    std::shared_ptr<archive_stream::ArchiveRollingSession> rolling_session;
     uint64_t bytes_streamed = 0;
     double speed_bps = 0.0;
     int active_connections = 0;
 };
 
-// Lightweight, zero-disk-usage multi-threaded HTTP/1.1 streaming proxy & BGFT JSON manifest server.
-// Allows PS4's native libSceBgft to download and install PKGs simultaneously (1x storage, zero temp files)
-// even from HTTPS (TLS 1.3), redirected (GitHub Releases), header-authenticated (Cookie/Referer) URLs,
-// or compressed .zip / .rar / .7z archives extracted on the fly in RAM!
+// Lightweight, high-speed multi-threaded HTTP/1.1 streaming proxy for PS4 native BGFT.
+// Allows PS4's libSceBgft to download and install PKGs simultaneously (1x storage, zero full temp files)
+// over loopback (http://127.0.0.1:<port>/stream/<id>.pkg) even from HTTPS (TLS 1.3), redirected
+// (GitHub Releases), header-authenticated (Cookie/Referer) URLs, or compressed .zip / .rar / .7z
+// archives using an ezRemote-Client-style rolling-block stream buffer (~32-48 MB max temp footprint).
 class StreamProxy {
 public:
     StreamProxy();
@@ -48,15 +56,18 @@ public:
     bool start(int preferred_port = 8081);
     void stop();
 
+    void set_cache_dir(const std::string& dir);
+
     bool is_running() const { return running_.load(); }
     int port() const { return port_.load(); }
     std::string base_url() const;
+    std::string local_loopback_base_url() const;
 
-    // Registers a PKG stream and builds its BGFT piece manifest JSON.
-    // If prefer_direct_http is true and upstream_url is plain http:// with no custom headers,
-    // the manifest points BGFT directly to upstream_url (allowing PS4 Rest Mode / background completion).
-    // Otherwise, the manifest routes BGFT through this zero-disk local HTTP proxy (/stream/<id>.pkg).
-    // Returns the manifest URL (http://<host>:<port>/manifest/<id>.json).
+    // Registers a PKG stream and returns the direct .pkg URL for BGFT:
+    // - If prefer_direct_http is true and upstream_url is plain http:// with no custom headers,
+    //   returns upstream_url directly (allowing PS4 Rest Mode / background completion).
+    // - Otherwise returns http://127.0.0.1:<port>/stream/<id>.pkg.
+    // Also keeps /manifest/<id>.json available for backwards compatibility.
     std::string register_stream(
         const std::string& id,
         const std::string& upstream_url,
@@ -68,8 +79,8 @@ public:
         bool* out_via_proxy = nullptr
     );
 
-    // Registers a remote compressed archive (.zip / .rar / .7z) PKG entry for zero-disk live
-    // extraction & BGFT stream-install (/stream/<id>.pkg).
+    // Registers a remote compressed archive (.zip / .rar / .7z) PKG entry for live
+    // extraction & BGFT stream-install, returning http://127.0.0.1:<port>/stream/<id>.pkg.
     std::string register_archive_stream(
         const std::string& id,
         const std::string& archive_url,
@@ -80,7 +91,8 @@ public:
         const std::map<std::string, std::string>& headers = {},
         bool stored_direct = false,
         uint64_t data_offset = 0,
-        std::vector<uint8_t> head_cache = {}
+        std::vector<uint8_t> head_cache = {},
+        bool start_session_now = true
     );
 
     // Registers a local .pkg file on this PS4 for PS4-to-PS4 LAN transfer (/local-pkg/<id>.pkg).
@@ -122,9 +134,10 @@ private:
     std::atomic<int> port_{0};
     std::atomic<bool> running_{false};
     std::atomic<int> active_workers_{0};
-    std::thread accept_thread_;
+    thread_util::JoinableThread accept_thread_;
 
     mutable std::mutex mtx_;
-    std::mutex archive_decode_mtx_; // Serializes heavy LZMA2/RAR5 archive decoders to prevent PS4 OOM
+    std::mutex archive_decode_mtx_; // Serializes fallback decoders if cache_dir_ is unset
+    std::string cache_dir_;
     std::unordered_map<std::string, StreamEntry> entries_;
 };

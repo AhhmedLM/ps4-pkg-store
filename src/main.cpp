@@ -11,6 +11,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <curl/curl.h>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -44,15 +45,19 @@ void save_renderer_bmp(SDL_Renderer* r, const std::string& path) {
 
 int main(int argc, char* argv[]) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(SIGPIPE)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
+    // Match ezRemote Client startup order: initialize PS4 sysmodules, Net pool, AppInstUtil,
+    // and BGFT BEFORE SDL_Init / curl_global_init!
+    pkg_installer::init();
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-
-    pkg_installer::init();
 
     if (TTF_Init() != 0) {
         std::fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());

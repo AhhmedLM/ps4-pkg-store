@@ -116,7 +116,7 @@ bool WebBridgeServer::start(int port) {
     }
 
     running_.store(true);
-    server_thread_ = std::thread(&WebBridgeServer::accept_loop, this);
+    server_thread_.start([this]() { accept_loop(); }, "pkgstore-web");
     return true;
 }
 

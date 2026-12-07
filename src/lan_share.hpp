@@ -2,13 +2,13 @@
 
 #include "config.hpp"
 #include "downloader.hpp"
+#include "thread_util.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 struct LanPeer {
@@ -97,7 +97,7 @@ private:
     int discovery_port_ = 8082;
     int udp_fd_ = -1;
     std::atomic<bool> running_{false};
-    std::thread disc_thread_;
+    thread_util::JoinableThread disc_thread_;
 
     mutable std::mutex mtx_;
     std::vector<std::string> extra_scan_dirs_;

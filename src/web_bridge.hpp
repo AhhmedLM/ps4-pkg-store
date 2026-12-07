@@ -4,10 +4,10 @@
 #include "config.hpp"
 #include "downloader.hpp"
 #include "lan_share.hpp"
+#include "thread_util.hpp"
 
 #include <atomic>
 #include <string>
-#include <thread>
 
 class WebBridgeServer {
 public:
@@ -39,5 +39,5 @@ private:
     int port_ = 8080;
     std::atomic<bool> running_{false};
     std::atomic<int> requests_served_{0};
-    std::thread server_thread_;
+    thread_util::JoinableThread server_thread_;
 };

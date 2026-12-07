@@ -141,7 +141,7 @@ void LanShareManager::start(int discovery_port) {
     }
 
     running_.store(true);
-    disc_thread_ = std::thread(&LanShareManager::discovery_loop, this);
+    disc_thread_.start([this]() { discovery_loop(); }, "pkgstore-lan");
 }
 
 void LanShareManager::stop() {

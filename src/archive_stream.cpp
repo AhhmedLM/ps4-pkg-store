@@ -1,4 +1,5 @@
 #include "archive_stream.hpp"
+#include "config.hpp"
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -8,6 +9,10 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace archive_stream {
@@ -476,7 +481,31 @@ ArchiveType detect_by_url(const std::string& url) {
     if (hash != std::string::npos) clean = clean.substr(0, hash);
     auto q = clean.find('?');
     if (q != std::string::npos) clean = clean.substr(0, q);
-    std::string low = to_lower_str(clean);
+    // Decode percent-encoded characters (e.g. %2E, %5D, %20)
+    std::string decoded;
+    decoded.reserve(clean.size());
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < clean.size(); ++i) {
+        if (clean[i] == '%' && i + 2 < clean.size()) {
+            int hi = hex_val(clean[i + 1]);
+            int lo = hex_val(clean[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                decoded.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        decoded.push_back(clean[i]);
+    }
+    while (!decoded.empty() && (decoded.back() == '/' || decoded.back() == ' ')) {
+        decoded.pop_back();
+    }
+    std::string low = to_lower_str(decoded);
     if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".zip") == 0) return ArchiveType::Zip;
     if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".rar") == 0) return ArchiveType::Rar;
     if (low.size() >= 3 && low.compare(low.size() - 3, 3, ".7z") == 0) return ArchiveType::SevenZip;
@@ -499,6 +528,347 @@ void split_url_and_entry(const std::string& raw_url, std::string& out_url, std::
     if (pos != std::string::npos) {
         out_url = raw_url.substr(0, pos);
         out_entry = raw_url.substr(pos + 7);
+    }
+}
+
+void cleanup_stream_cache(const std::string& cache_dir) {
+    if (cache_dir.empty()) return;
+    DIR* d = opendir(cache_dir.c_str());
+    if (!d) return;
+    while (struct dirent* ent = readdir(d)) {
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".bin") == 0) {
+            std::string full = cache_dir + "/" + name;
+            std::remove(full.c_str());
+        }
+    }
+    closedir(d);
+}
+
+// ---------------------------------------------------------------------------
+// RollingStreamBuffer (ezRemote Client SplitFile pattern)
+// ---------------------------------------------------------------------------
+RollingStreamBuffer::RollingStreamBuffer(std::string cache_dir, std::string session_id)
+    : cache_dir_(std::move(cache_dir)), session_id_(std::move(session_id)) {
+    if (!cache_dir_.empty()) {
+        config::ensure_dir(cache_dir_);
+    }
+}
+
+RollingStreamBuffer::~RollingStreamBuffer() {
+    abort();
+}
+
+bool RollingStreamBuffer::ensure_block_open_locked(size_t block_idx) {
+    if (block_idx >= blocks_.size()) {
+        blocks_.resize(block_idx + 1);
+    }
+    Block& blk = blocks_[block_idx];
+    if (blk.deleted) return false;
+    if (blk.fd >= 0) return true;
+
+    if (blk.path.empty()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "_b%06zu.bin", block_idx);
+        blk.path = cache_dir_ + "/" + session_id_ + buf;
+    }
+    blk.fd = ::open(blk.path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (blk.fd < 0) {
+        error_ = "Failed to open rolling cache block: " + blk.path;
+        return false;
+    }
+    return true;
+}
+
+void RollingStreamBuffer::prune_old_blocks_locked() {
+    size_t seq_blk = static_cast<size_t>(seq_read_end_ / kBlockSize);
+    if (seq_blk <= kKeepBehindBlocks) return;
+    size_t prune_before = seq_blk - kKeepBehindBlocks;
+    // Always start at i = 1 so block 0 (0..4 MB) stays pinned for BGFT header/SFO seeks!
+    for (size_t i = 1; i < prune_before && i < blocks_.size(); ++i) {
+        Block& blk = blocks_[i];
+        if (!blk.deleted) {
+            if (blk.fd >= 0) {
+                ::close(blk.fd);
+                blk.fd = -1;
+            }
+            if (!blk.path.empty()) {
+                std::remove(blk.path.c_str());
+            }
+            blk.deleted = true;
+        }
+    }
+}
+
+void RollingStreamBuffer::cleanup_all_blocks_locked() {
+    for (auto& blk : blocks_) {
+        if (blk.fd >= 0) {
+            ::close(blk.fd);
+            blk.fd = -1;
+        }
+        if (!blk.path.empty() && !blk.deleted) {
+            std::remove(blk.path.c_str());
+            blk.deleted = true;
+        }
+    }
+    blocks_.clear();
+}
+
+bool RollingStreamBuffer::write(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return true;
+
+    size_t pos = 0;
+    while (pos < len) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [&]() {
+            if (aborted_ || failed_) return true;
+            uint64_t horizon = std::max(seq_read_end_, max_read_req_) + kMaxAheadBytes;
+            return written_bytes_ < horizon;
+        });
+        if (aborted_ || failed_) return false;
+
+        size_t block_idx = static_cast<size_t>(written_bytes_ / kBlockSize);
+        size_t block_off = static_cast<size_t>(written_bytes_ % kBlockSize);
+        size_t space_in_blk = kBlockSize - block_off;
+        size_t take = std::min<size_t>(len - pos, std::min<size_t>(space_in_blk, 65536));
+
+        if (!ensure_block_open_locked(block_idx)) {
+            failed_ = true;
+            cv_.notify_all();
+            return false;
+        }
+
+        Block& blk = blocks_[block_idx];
+        size_t done = 0;
+        while (done < take) {
+            ssize_t w = ::pwrite(blk.fd, data + pos + done, take - done,
+                                 static_cast<off_t>(block_off + done));
+            if (w <= 0) {
+                error_ = "Rolling cache pwrite failed (storage full?)";
+                failed_ = true;
+                cv_.notify_all();
+                return false;
+            }
+            done += static_cast<size_t>(w);
+        }
+
+        if (block_off + done > blk.size) {
+            blk.size = block_off + done;
+        }
+        written_bytes_ += done;
+        pos += done;
+        cv_.notify_all();
+    }
+    return true;
+}
+
+void RollingStreamBuffer::finish_eof() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    eof_ = true;
+    cv_.notify_all();
+}
+
+void RollingStreamBuffer::fail(const std::string& err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (error_.empty()) error_ = err;
+    failed_ = true;
+    cv_.notify_all();
+}
+
+ssize_t RollingStreamBuffer::read_at(uint64_t offset, uint8_t* dst, size_t len) {
+    if (!dst || len == 0) return 0;
+
+    std::unique_lock<std::mutex> lk(mtx_);
+    if (offset + len > max_read_req_) {
+        max_read_req_ = offset + len;
+        cv_.notify_all(); // Un-throttle extractor if BGFT probes ahead (e.g. param.sfo/icon0)
+    }
+
+    cv_.wait(lk, [&]() {
+        return aborted_ || failed_ || eof_ || written_bytes_ > offset;
+    });
+
+    if (aborted_) return -1;
+    if (offset >= written_bytes_) {
+        if (failed_) return -1;
+        return 0; // Clean EOF
+    }
+
+    size_t block_idx = static_cast<size_t>(offset / kBlockSize);
+    size_t block_off = static_cast<size_t>(offset % kBlockSize);
+    if (block_idx >= blocks_.size() || blocks_[block_idx].deleted || blocks_[block_idx].fd < 0) {
+        return -1;
+    }
+
+    uint64_t avail_total = written_bytes_ - offset;
+    size_t avail_in_blk = (blocks_[block_idx].size > block_off) ? (blocks_[block_idx].size - block_off) : 0;
+    size_t take = static_cast<size_t>(std::min<uint64_t>(len, std::min<uint64_t>(avail_total, avail_in_blk)));
+    if (take > 65536) take = 65536;
+    if (take == 0) return 0;
+
+    ssize_t rd = ::pread(blocks_[block_idx].fd, dst, take, static_cast<off_t>(block_off));
+    if (rd <= 0) return -1;
+
+    uint64_t read_end = offset + static_cast<uint64_t>(rd);
+    if (offset <= seq_read_end_ + 256 * 1024 && read_end > seq_read_end_) {
+        seq_read_end_ = read_end;
+        prune_old_blocks_locked();
+        cv_.notify_all(); // Wake throttled extractor
+    }
+    return rd;
+}
+
+void RollingStreamBuffer::abort() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    aborted_ = true;
+    cv_.notify_all();
+    cleanup_all_blocks_locked();
+}
+
+std::string RollingStreamBuffer::last_error() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return error_;
+}
+
+uint64_t RollingStreamBuffer::written_bytes() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return written_bytes_;
+}
+
+// ---------------------------------------------------------------------------
+// ArchiveRollingSession
+// ---------------------------------------------------------------------------
+ArchiveRollingSession::~ArchiveRollingSession() {
+    stop();
+}
+
+bool ArchiveRollingSession::start(
+    const std::string& cache_dir,
+    const std::string& session_id,
+    const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    const std::string& entry_name
+) {
+    stop();
+    std::lock_guard<std::mutex> lk(stop_mtx_);
+    url_ = url;
+    headers_ = headers;
+    entry_name_ = entry_name;
+    auto buf = std::make_shared<RollingStreamBuffer>(cache_dir, session_id);
+    buffer_ = buf;
+    running_.store(true);
+    if (!worker_.start([this]() { run_extractor(); }, "pkgstore-arc")) {
+        running_.store(false);
+        buf->abort();
+        buffer_.reset();
+        return false;
+    }
+    return true;
+}
+
+void ArchiveRollingSession::stop() {
+    running_.store(false);
+    std::shared_ptr<RollingStreamBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        buf = buffer_;
+    }
+    if (buf) {
+        buf->abort();
+    }
+    std::lock_guard<std::mutex> lk(stop_mtx_);
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+ssize_t ArchiveRollingSession::read_at(uint64_t offset, uint8_t* dst, size_t len) {
+    std::shared_ptr<RollingStreamBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        buf = buffer_;
+    }
+    if (!buf) return -1;
+    return buf->read_at(offset, dst, len);
+}
+
+std::string ArchiveRollingSession::last_error() const {
+    std::shared_ptr<RollingStreamBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        buf = buffer_;
+    }
+    if (!buf) return "";
+    return buf->last_error();
+}
+
+void ArchiveRollingSession::run_extractor() {
+    HttpRangeReader reader(url_, headers_, &running_);
+    std::string err;
+    if (!reader.init(err)) {
+        buffer_->fail(err.empty() ? "Archive HTTP init failed" : err);
+        return;
+    }
+
+    ArchiveType atype = detect_by_magic(reader.initial_buf().data(), reader.initial_buf().size());
+    if (atype == ArchiveType::None) atype = detect_by_url(reader.final_url());
+
+    struct archive* a = open_libarchive_reader(reader);
+    if (!a) {
+        buffer_->fail("Failed to open archive for rolling stream");
+        return;
+    }
+
+    std::vector<uint8_t> buf(65536); // Heap-allocated 64 KB buffer (PS4 stack safe)
+    struct archive_entry* entry = nullptr;
+    bool found = false;
+    while (running_.load() && archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+        const char* path_c = archive_entry_pathname(entry);
+        std::string name = path_c ? path_c : "";
+        bool match = (!entry_name_.empty()) ? (name == entry_name_) : is_pkg_entry_name(name);
+        if (match) {
+            found = true;
+            break;
+        }
+        if (atype == ArchiveType::SevenZip) {
+            // Solid 7z requires draining preceding entries via archive_read_data
+            while (running_.load() && archive_read_data(a, buf.data(), buf.size()) > 0) {}
+        } else {
+            archive_read_data_skip(a);
+        }
+    }
+
+    if (!running_.load()) {
+        archive_read_free(a);
+        return;
+    }
+    if (!found) {
+        archive_read_free(a);
+        buffer_->fail("Target PKG entry not found in archive");
+        return;
+    }
+
+    while (running_.load()) {
+        la_ssize_t n = archive_read_data(a, buf.data(), buf.size());
+        if (n < 0) {
+            const char* aerr = archive_error_string(a);
+            std::string msg = aerr ? std::string("Archive decompress error: ") + aerr : "Archive read error";
+            archive_read_free(a);
+            buffer_->fail(msg);
+            return;
+        }
+        if (n == 0) {
+            break; // Clean EOF
+        }
+        if (!buffer_->write(buf.data(), static_cast<size_t>(n))) {
+            break; // Aborted or write error
+        }
+    }
+
+    archive_read_free(a);
+    if (running_.load()) {
+        buffer_->finish_eof();
     }
 }
 

@@ -1,4 +1,5 @@
 #include "../src/arabic_shaper.hpp"
+#include "../src/archive_stream.hpp"
 #include "../src/catalog.hpp"
 #include "../src/config.hpp"
 #include "../src/downloader.hpp"
@@ -552,7 +553,8 @@ int main() {
             srv.stop();
 
             assert(installed);
-            assert(count_files_in_dir(cfg.download_dir) == 0); // Zero temp files on disk!
+            assert(count_files_in_dir(cfg.download_dir) == 0); // Zero temp PKG files on disk!
+            assert(count_files_in_dir(cfg.data_dir + "/stream_cache") == 0); // Zero leftover rolling blocks!
         };
 
         run_archive_stream_test(zip_store_path, "game_store.zip", "run_zip_store", 18160);
@@ -600,9 +602,68 @@ int main() {
             srv.stop();
             assert(installed_cnt == 2);
             assert(count_files_in_dir(cfg.download_dir) == 0);
+            assert(count_files_in_dir(cfg.data_dir + "/stream_cache") == 0);
         }
 
-        std::cout << "[PASS] Zero-Disk Live Archive Stream-Install (.zip Store, .zip Deflate, .7z & Multi-PKG 7z — 0 temp files!)\n";
+        std::cout << "[PASS] Rolling-Window Live Archive Stream-Install (.zip Store, .zip Deflate, .7z & Multi-PKG 7z — 0 leftover cache files!)\n";
+    }
+
+    // 10. Test RollingStreamBuffer (ezRemote SplitFile pattern): 28 MB multi-block pruning, block-0 pinning, & percent-encoded URL detection
+    {
+        assert(archive_stream::detect_by_url("https://host/My%20Game%5BUSA%5D.7z?token=abc") == archive_stream::ArchiveType::SevenZip);
+        assert(archive_stream::detect_by_url("https://host/Pack%2Erar#entry=foo.pkg") == archive_stream::ArchiveType::Rar);
+        assert(archive_stream::detect_by_url("https://host/Game%20Update.ZIP/") == archive_stream::ArchiveType::Zip);
+
+        std::string rdir = test_dir + "/rolling_unit";
+        config::ensure_dir(rdir);
+        constexpr uint64_t kTotal = 28ULL * 1024 * 1024; // 7 x 4 MB blocks -> triggers pruning of blocks 1..2!
+        {
+            archive_stream::RollingStreamBuffer rbuf(rdir, "unit_sess");
+            std::thread writer([&]() {
+                std::vector<uint8_t> chunk(256 * 1024);
+                uint64_t written = 0;
+                while (written < kTotal) {
+                    for (size_t i = 0; i < chunk.size(); ++i) {
+                        chunk[i] = static_cast<uint8_t>(((written + i) * 13 + 7) & 0xFF);
+                    }
+                    assert(rbuf.write(chunk.data(), chunk.size()));
+                    written += chunk.size();
+                }
+                rbuf.finish_eof();
+            });
+
+            // 1. Simulate BGFT ahead-seek (e.g. param.sfo at 6 MB) before linear read
+            std::vector<uint8_t> probe(4096);
+            ssize_t pr = rbuf.read_at(6ULL * 1024 * 1024, probe.data(), probe.size());
+            assert(pr == 4096);
+            assert(probe[0] == static_cast<uint8_t>(((6ULL * 1024 * 1024) * 13 + 7) & 0xFF));
+
+            // 2. Linear read from 0..28 MB
+            std::vector<uint8_t> rchunk(65536);
+            uint64_t off = 0;
+            while (off < kTotal) {
+                ssize_t n = rbuf.read_at(off, rchunk.data(), rchunk.size());
+                assert(n > 0);
+                assert(rchunk[0] == static_cast<uint8_t>((off * 13 + 7) & 0xFF));
+                off += static_cast<uint64_t>(n);
+            }
+            assert(off == kTotal);
+            assert(rbuf.read_at(kTotal, rchunk.data(), 64) == 0); // Clean EOF
+
+            // 3. Verify block 0 is STILL pinned and readable after 28 MB!
+            ssize_t h0 = rbuf.read_at(0, probe.data(), 256);
+            assert(h0 == 256);
+            assert(probe[0] == 7);
+
+            // 4. Verify old blocks were pruned (total blocks on disk < 7!)
+            int on_disk = count_files_in_dir(rdir);
+            assert(on_disk > 0 && on_disk < 7);
+
+            writer.join();
+        }
+        // 5. After destruction, 0 block files left on disk!
+        assert(count_files_in_dir(rdir) == 0);
+        std::cout << "[PASS] RollingStreamBuffer multi-block pruning, block-0 pinning & URL percent-decode\n";
     }
 
     pkg_installer::shutdown();

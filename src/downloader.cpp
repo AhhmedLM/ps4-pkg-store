@@ -246,10 +246,13 @@ DownloadManager::~DownloadManager() {
 
 void DownloadManager::start() {
     stop_flag_.store(false);
+    std::string cache_dir = cfg_.data_dir + "/stream_cache";
+    archive_stream::cleanup_stream_cache(cache_dir);
+    stream_proxy_.set_cache_dir(cache_dir);
     stream_proxy_.start(cfg_.stream_proxy_port);
     load_queue();
     if (!worker_.joinable()) {
-        worker_.start([this]() { worker_loop(); });
+        worker_.start([this]() { worker_loop(); }, "pkgstore-dl");
     }
 }
 
@@ -714,7 +717,8 @@ void DownloadManager::load_queue() {
                         archive_stream::split_url_and_entry(t.url, clean_url, unused_entry);
                         stream_proxy_.register_archive_stream(
                             t.id, clean_url, t.archive_entry_name, t.title, t.total_bytes,
-                            t.digest_hex, t.custom_headers, t.archive_stored_direct, t.archive_data_offset
+                            t.digest_hex, t.custom_headers, t.archive_stored_direct, t.archive_data_offset,
+                            {}, false
                         );
                         t.via_proxy = true;
                     } else {

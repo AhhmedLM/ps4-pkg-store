@@ -22,13 +22,14 @@
 #include <orbis/Net.h>
 #include <orbis/NetCtl.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/SystemService.h>
 #include <orbis/UserService.h>
 #include <orbis/libkernel.h>
 
 extern "C" int32_t sceSysUtilSendSystemNotificationWithText(int32_t messageType, const char* message);
 
 // Exact LP64 (64-bit x86_64 Orbis) ABI definitions for libSceBgft.sprx.
-// Using uint64_t for packageSize and progress sizes fixes >4GB games and struct alignment.
+// Verified against cy33hc/ps4-ezremote-client and e1z0/PS4-Games-Installer.
 typedef int32_t BgftTaskId;
 
 constexpr uint32_t BGFT_TASK_OPT_NONE = 0x0;
@@ -85,17 +86,23 @@ struct BgftTaskProgress {
     int32_t localCopyPercent;
 };
 
+static_assert(sizeof(BgftDownloadParam) == 104, "BGFT download param ABI");
+static_assert(sizeof(BgftDownloadParamEx) == 112, "BGFT local storage ABI");
+static_assert(sizeof(BgftTaskProgress) == 64, "BGFT progress ABI");
+
 extern "C" {
 int32_t sceBgftServiceIntInit(BgftInitParams* params);
 int32_t sceBgftServiceIntTerm(void);
 int32_t sceBgftServiceIntDownloadRegisterTask(BgftDownloadParam* params, BgftTaskId* taskId);
 int32_t sceBgftServiceIntDebugDownloadRegisterPkg(BgftDownloadParam* params, BgftTaskId* taskId);
 int32_t sceBgftServiceIntDownloadRegisterTaskByStorageEx(BgftDownloadParamEx* params, BgftTaskId* taskId);
-int32_t sceBgftServiceIntDownloadStartTask(BgftTaskId taskId);
-int32_t sceBgftServiceIntDownloadPauseTask(BgftTaskId taskId);
-int32_t sceBgftServiceIntDownloadResumeTask(BgftTaskId taskId);
-int32_t sceBgftServiceIntDownloadStopTask(BgftTaskId taskId);
 int32_t sceBgftServiceIntDownloadUnregisterTask(BgftTaskId taskId);
+
+// App-safe BGFT task controls (exact functions used by ezRemote Client & PS4-Games-Installer!)
+int32_t sceBgftServiceDownloadStartTask(BgftTaskId taskId);
+int32_t sceBgftServiceDownloadPauseTask(BgftTaskId taskId);
+int32_t sceBgftServiceDownloadResumeTask(BgftTaskId taskId);
+int32_t sceBgftServiceDownloadStopTask(BgftTaskId taskId);
 int32_t sceBgftServiceDownloadGetProgress(BgftTaskId taskId, BgftTaskProgress* progress);
 int32_t sceBgftServiceDownloadFindTaskByContentId(const char* contentId, int32_t subType, BgftTaskId* taskId);
 
@@ -277,12 +284,9 @@ void ensure_installer_modules_loaded() {
     if (g_installer_tried) return;
     g_installer_tried = true;
 
-    // Load internal sysmodules via official Orbis Sysmodule API (matching flatz RPI & RPI NextGen)
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSCORE);
+    // Exact sysmodule order proven by cy33hc/ps4-ezremote-client
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
-    if (sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE) == 0) {
-        sceUserServiceInitialize(nullptr);
-    }
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NP_COMMON);
@@ -413,46 +417,100 @@ int sim_xfer_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 }
 
 void run_sim_bgft_worker(std::shared_ptr<SimBgftTask> task) {
-    // 1. Fetch BGFT JSON manifest over HTTP (exact same flow as real PS4 SceBgft!)
-    std::string manifest_body;
-    {
-        CURL* c = curl_easy_init();
-        if (!c) {
-            task->error_code.store(-1);
-            return;
-        }
-        curl_easy_setopt(c, CURLOPT_URL, task->manifest_url.c_str());
-        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, sim_str_write_cb);
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &manifest_body);
-        CURLcode rc = curl_easy_perform(c);
-        long code = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-        curl_easy_cleanup(c);
-        if (rc != CURLE_OK || code < 200 || code >= 300) {
-            task->error_code.store(static_cast<int32_t>(0x80990033));
-            return;
-        }
-    }
+    bool is_json_manifest = (task->manifest_url.size() >= 5 &&
+                             task->manifest_url.compare(task->manifest_url.size() - 5, 5, ".json") == 0);
 
-    try {
-        auto j = nlohmann::json::parse(manifest_body);
-        if (!j.contains("pieces") || !j["pieces"].is_array() || j["pieces"].empty()) {
+    if (is_json_manifest) {
+        // Legacy JSON manifest mode
+        std::string manifest_body;
+        {
+            CURL* c = curl_easy_init();
+            if (!c) {
+                task->error_code.store(-1);
+                return;
+            }
+            curl_easy_setopt(c, CURLOPT_URL, task->manifest_url.c_str());
+            curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, sim_str_write_cb);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &manifest_body);
+            CURLcode rc = curl_easy_perform(c);
+            long code = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_cleanup(c);
+            if (rc != CURLE_OK || code < 200 || code >= 300) {
+                task->error_code.store(static_cast<int32_t>(0x80990033));
+                return;
+            }
+        }
+
+        try {
+            auto j = nlohmann::json::parse(manifest_body);
+            if (!j.contains("pieces") || !j["pieces"].is_array() || j["pieces"].empty()) {
+                task->error_code.store(static_cast<int32_t>(0x80990034));
+                return;
+            }
+            task->piece_url = j["pieces"][0].value("url", "");
+            uint64_t orig_sz = j.value("originalFileSize", 0ULL);
+            if (orig_sz > 0) task->total.store(orig_sz);
+            if (task->piece_url.empty()) {
+                task->error_code.store(static_cast<int32_t>(0x80990034));
+                return;
+            }
+        } catch (...) {
             task->error_code.store(static_cast<int32_t>(0x80990034));
             return;
         }
-        task->piece_url = j["pieces"][0].value("url", "");
-        uint64_t orig_sz = j.value("originalFileSize", 0ULL);
-        if (orig_sz > 0) task->total.store(orig_sz);
-        if (task->piece_url.empty()) {
-            task->error_code.store(static_cast<int32_t>(0x80990034));
-            return;
+    } else {
+        // Direct .pkg URL mode (matching real PS4 ezRemote Client & PS4-Games-Installer!)
+        task->piece_url = task->manifest_url;
+
+        // Mimic real PS4 BGFT pre-flight: HEAD + initial Range 0-4095 header read
+        {
+            CURL* hc = curl_easy_init();
+            if (hc) {
+                curl_easy_setopt(hc, CURLOPT_URL, task->piece_url.c_str());
+                curl_easy_setopt(hc, CURLOPT_NOBODY, 1L);
+                curl_easy_setopt(hc, CURLOPT_FOLLOWLOCATION, 1L);
+                curl_easy_setopt(hc, CURLOPT_NOSIGNAL, 1L);
+                curl_easy_setopt(hc, CURLOPT_CONNECTTIMEOUT, 5L);
+                curl_easy_setopt(hc, CURLOPT_TIMEOUT, 10L);
+                CURLcode hrc = curl_easy_perform(hc);
+                long hcode = 0;
+                curl_off_t hcl = -1;
+                curl_easy_getinfo(hc, CURLINFO_RESPONSE_CODE, &hcode);
+                curl_easy_getinfo(hc, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &hcl);
+                curl_easy_cleanup(hc);
+                if (hrc == CURLE_OK && hcode >= 200 && hcode < 300 && hcl > 0 && task->total.load() == 0) {
+                    task->total.store(static_cast<uint64_t>(hcl));
+                }
+            }
         }
-    } catch (...) {
-        task->error_code.store(static_cast<int32_t>(0x80990034));
-        return;
+        {
+            std::string probe_hdr;
+            CURL* pc = curl_easy_init();
+            if (pc) {
+                curl_easy_setopt(pc, CURLOPT_URL, task->piece_url.c_str());
+                curl_easy_setopt(pc, CURLOPT_RANGE, "0-4095");
+                curl_easy_setopt(pc, CURLOPT_FOLLOWLOCATION, 1L);
+                curl_easy_setopt(pc, CURLOPT_NOSIGNAL, 1L);
+                curl_easy_setopt(pc, CURLOPT_CONNECTTIMEOUT, 5L);
+                curl_easy_setopt(pc, CURLOPT_TIMEOUT, 10L);
+                curl_easy_setopt(pc, CURLOPT_WRITEFUNCTION, sim_str_write_cb);
+                curl_easy_setopt(pc, CURLOPT_WRITEDATA, &probe_hdr);
+                CURLcode prc = curl_easy_perform(pc);
+                long pcode = 0;
+                curl_easy_getinfo(pc, CURLINFO_RESPONSE_CODE, &pcode);
+                curl_easy_cleanup(pc);
+                if (prc != CURLE_OK || pcode >= 400 || probe_hdr.size() < 4 ||
+                    static_cast<uint8_t>(probe_hdr[0]) != 0x7F || probe_hdr[1] != 'C' ||
+                    probe_hdr[2] != 'N' || probe_hdr[3] != 'T') {
+                    task->error_code.store(static_cast<int32_t>(0x80990055));
+                    return;
+                }
+            }
+        }
     }
 
     // 2. Stream PKG piece directly into RAM (with full pause/resume HTTP Range loop!)
@@ -542,6 +600,7 @@ bool init() {
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NETCTL);
     sceNetInit();
+    sceNetPoolCreate("pkg_store", 4 * 1024 * 1024, 0);
     sceNetCtlInit();
     ensure_installer_modules_loaded();
     return true;
@@ -837,13 +896,13 @@ StreamInstallResult register_and_start_stream(
         params.entitlementType = 5;
         params.id = meta.content_id.c_str();
         params.contentUrl = manifest_url.c_str();
-        params.contentExUrl = nullptr;
+        params.contentExUrl = "";
         params.contentName = title.c_str();
         params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
-        params.skuId = nullptr;
+        params.skuId = "";
         params.option = opt_flags;
         params.playgoScenarioId = "0";
-        params.releaseDate = nullptr;
+        params.releaseDate = "";
         params.packageType = meta.package_type_str.c_str();
         params.packageSubType = "";
         params.packageSize = meta.effective_size();
@@ -855,18 +914,9 @@ StreamInstallResult register_and_start_stream(
         return sceBgftServiceIntDownloadRegisterTask(&params, &out_id);
     };
 
-    // Clear any stale/duplicate BGFT task for the same Content ID before registering
-    {
-        BgftTaskId old_tid = -1;
-        if (sceBgftServiceDownloadFindTaskByContentId(meta.content_id.c_str(), content_type_to_subtype(meta.content_type), &old_tid) == 0 && old_tid >= 0) {
-            sceBgftServiceIntDownloadStopTask(old_tid);
-            sceBgftServiceIntDownloadUnregisterTask(old_tid);
-        }
-    }
-
     constexpr int32_t BGFT_ERR_CONFLICT = static_cast<int32_t>(0x80990015);
     BgftTaskId task_id = -1;
-    // Standard BGFT option (matching flatz RPI & RPI NextGen — FORCE_UPDATE 0x8 triggers 0x80990015!)
+    // Standard BGFT option (matching ezRemote Client & PS4-Games-Installer — FORCE_UPDATE 0x8 triggers 0x80990015!)
     uint32_t base_opts = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
     int32_t rc = try_register(base_opts, false, task_id);
 
@@ -911,7 +961,7 @@ StreamInstallResult register_and_start_stream(
         return res;
     }
 
-    rc = sceBgftServiceIntDownloadStartTask(task_id);
+    rc = sceBgftServiceDownloadStartTask(task_id);
     if (rc != 0) {
         sceBgftServiceIntDownloadUnregisterTask(task_id);
         char buf[64];
@@ -956,6 +1006,7 @@ StreamProgress get_stream_progress(int32_t task_id) {
 
 #if defined(__PS4__) || defined(__ORBIS__)
     if (!g_bgft_ready) return sp;
+    sceSystemServicePowerTick();
     BgftTaskProgress prog{};
     int32_t rc = sceBgftServiceDownloadGetProgress(task_id, &prog);
     if (rc != 0) {
@@ -996,7 +1047,7 @@ bool pause_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
     if (!g_bgft_ready) return false;
-    return sceBgftServiceIntDownloadPauseTask(task_id) == 0;
+    return sceBgftServiceDownloadPauseTask(task_id) == 0;
 #else
     std::lock_guard<std::mutex> lk(g_sim_mtx);
     auto it = g_sim_tasks.find(task_id);
@@ -1010,7 +1061,7 @@ bool resume_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
     if (!g_bgft_ready) return false;
-    return sceBgftServiceIntDownloadResumeTask(task_id) == 0;
+    return sceBgftServiceDownloadResumeTask(task_id) == 0;
 #else
     std::lock_guard<std::mutex> lk(g_sim_mtx);
     auto it = g_sim_tasks.find(task_id);
@@ -1024,7 +1075,7 @@ bool cancel_stream(int32_t task_id) {
     if (task_id < 0) return false;
 #if defined(__PS4__) || defined(__ORBIS__)
     if (!g_bgft_ready) return false;
-    bool ok = (sceBgftServiceIntDownloadStopTask(task_id) == 0);
+    bool ok = (sceBgftServiceDownloadStopTask(task_id) == 0);
     ok = (sceBgftServiceIntDownloadUnregisterTask(task_id) == 0) || ok;
     return ok;
 #else
@@ -1100,6 +1151,7 @@ InstallResult install_local_pkg(
         param_ex.params.entitlementType = 5;
         param_ex.params.id = meta.content_id.c_str();
         param_ex.params.contentUrl = pkg_path.c_str();
+        param_ex.params.contentExUrl = "";
         param_ex.params.contentName = title.c_str();
         param_ex.params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
         param_ex.params.skuId = "";
@@ -1114,10 +1166,11 @@ InstallResult install_local_pkg(
         BgftTaskId task_id = -1;
         int32_t rc = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&param_ex, &task_id);
         if (rc == 0 && task_id >= 0) {
-            rc = sceBgftServiceIntDownloadStartTask(task_id);
+            rc = sceBgftServiceDownloadStartTask(task_id);
             if (rc == 0) {
                 notify_system("Installing: " + title);
                 for (int ticks = 0; ticks < 3600; ++ticks) {
+                    sceSystemServicePowerTick();
                     BgftTaskProgress prog{};
                     int32_t prc = sceBgftServiceDownloadGetProgress(task_id, &prog);
                     if (prc != 0) {
