@@ -309,7 +309,7 @@ std::string DownloadManager::enqueue(
                     if (existing.stream_mode && existing.bgft_task_id >= 0 && existing.state == TaskState::Paused) {
                         bgft_to_resume = existing.bgft_task_id;
                         existing.state = TaskState::Downloading;
-                        existing.last_polled_ms = now_steady_ms();
+                        existing.reset_speed_samples(now_steady_ms(), existing.downloaded_bytes);
                     } else {
                         existing.state = TaskState::Queued;
                     }
@@ -446,15 +446,16 @@ void DownloadManager::resume_task(const std::string& task_id) {
                             );
                             t.via_proxy = true;
                         } else {
-                            bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
-                            stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                            bool prefer_direct = (!t.via_proxy && !t.force_proxy && t.custom_headers.empty());
+                            bool allow_https = prefer_direct && cfg_.direct_https_bgft;
+                            stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex,
+                                                          t.custom_headers, prefer_direct, &t.via_proxy, {}, allow_https);
                         }
                     }
                     bgft_to_resume = t.bgft_task_id;
                     need_requeue_if_resume_fails = true;
                     t.state = TaskState::Downloading;
-                    t.last_polled_ms = now_steady_ms();
-                    t.last_polled_bytes = t.downloaded_bytes;
+                    t.reset_speed_samples(now_steady_ms(), t.downloaded_bytes);
                 } else {
                     t.bgft_task_id = -1;
                     t.bgft_seen_active = false;
@@ -537,6 +538,7 @@ void DownloadManager::retry_task(const std::string& task_id) {
             }
             t.error_message.clear();
             t.retry_count = 0;
+            t.force_proxy = false;
             t.state = TaskState::Queued;
             save_queue_locked();
             cv_.notify_all();
@@ -648,6 +650,7 @@ void DownloadManager::save_queue_locked() {
         item["state"] = task_state_to_string(t.state);
         item["stream_mode"] = t.stream_mode;
         item["via_proxy"] = t.via_proxy;
+        item["force_proxy"] = t.force_proxy;
         item["is_archive"] = t.is_archive;
         item["archive_entry_name"] = t.archive_entry_name;
         item["archive_stored_direct"] = t.archive_stored_direct;
@@ -693,6 +696,7 @@ void DownloadManager::load_queue() {
             t.state = task_state_from_string(item.value("state", "paused"));
             t.stream_mode = item.value("stream_mode", t.part_path.empty());
             t.via_proxy = item.value("via_proxy", false);
+            t.force_proxy = item.value("force_proxy", false);
             t.is_archive = item.value("is_archive", false);
             t.archive_entry_name = item.value("archive_entry_name", "");
             t.archive_stored_direct = item.value("archive_stored_direct", false);
@@ -727,8 +731,10 @@ void DownloadManager::load_queue() {
                         );
                         t.via_proxy = true;
                     } else {
-                        bool prefer_direct = (t.url.rfind("http://", 0) == 0 && t.custom_headers.empty() && !t.via_proxy);
-                        stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex, t.custom_headers, prefer_direct, &t.via_proxy);
+                        bool prefer_direct = (!t.via_proxy && !t.force_proxy && t.custom_headers.empty());
+                        bool allow_https = prefer_direct && cfg_.direct_https_bgft;
+                        stream_proxy_.register_stream(t.id, t.url, t.title, t.total_bytes, t.digest_hex,
+                                                      t.custom_headers, prefer_direct, &t.via_proxy, {}, allow_https);
                     }
                 }
 
@@ -737,7 +743,7 @@ void DownloadManager::load_queue() {
                 if (existing_bgft >= 0) {
                     t.bgft_task_id = existing_bgft;
                     t.bgft_seen_active = true;
-                    t.last_polled_ms = now_steady_ms();
+                    t.reset_speed_samples(now_steady_ms(), t.downloaded_bytes);
                     if (t.state == TaskState::Downloading || t.state == TaskState::Queued) {
                         if (cfg_.auto_resume_on_boot) {
                             pkg_installer::resume_stream(existing_bgft);
@@ -857,6 +863,7 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
     std::string url;
     std::string title;
     std::map<std::string, std::string> headers;
+    bool force_proxy = false;
 
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -864,10 +871,11 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         if (it == tasks_.end() || it->state != TaskState::Queued || !it->stream_mode) return;
         it->state = TaskState::Downloading;
         it->error_message.clear();
-        it->speed_bps = 0.0;
+        it->reset_speed_samples(now_steady_ms(), it->downloaded_bytes);
         url = it->url;
         title = it->title;
         headers = it->custom_headers;
+        force_proxy = it->force_proxy;
         save_queue_locked();
     }
 
@@ -944,7 +952,7 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         stream_proxy_.start(cfg_.stream_proxy_port);
     }
 
-    // Step 2: Register deterministic stream + BGFT JSON manifest
+    // Step 2: Register deterministic stream + BGFT URL
     bool via_proxy = false;
     std::string manifest_url;
     if (is_archive) {
@@ -963,12 +971,46 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         );
         via_proxy = true;
     } else {
-        // Route directly when plain http:// with no redirect and no custom headers (enables PS4 Rest Mode!).
-        // Otherwise route through embedded zero-disk StreamProxy (handles HTTPS TLS 1.3, redirects, Cookies, Referer).
-        bool prefer_direct = (clean_url.rfind("http://", 0) == 0 &&
-                              meta.final_url.rfind("http://", 0) == 0 &&
-                              meta.final_url == clean_url &&
-                              headers.empty());
+        // Smart Direct BGFT routing:
+        // If resolved URL is <=900 chars with no custom headers (and either plain http:// or
+        // https:// when direct_https_bgft is enabled), pass directly to PS4 BGFT so the user
+        // can CLOSE the app or enter Rest Mode for full unthrottled official-Store speed!
+        // If PS4 BGFT rejects the direct URL (e.g. TLS 1.3-only or cert issue), we transparently
+        // fall back to the 24 MB RAM Read-Ahead StreamProxy!
+        std::string resolved = meta.final_url.empty() ? clean_url : meta.final_url;
+        bool short_url = !resolved.empty() && resolved.size() <= 900;
+        bool final_is_http = short_url && (resolved.rfind("http://", 0) == 0);
+        bool final_is_https = short_url && (resolved.rfind("https://", 0) == 0);
+        bool allow_direct_https = cfg_.direct_https_bgft && final_is_https;
+        bool prefer_direct = !force_proxy && headers.empty() && (final_is_http || allow_direct_https);
+        std::string reg_url = prefer_direct ? resolved : clean_url;
+
+        manifest_url = stream_proxy_.register_stream(
+            task_id,
+            reg_url,
+            title,
+            meta.effective_size(),
+            meta.digest_hex,
+            headers,
+            prefer_direct,
+            &via_proxy,
+            meta.head_cache,
+            allow_direct_https
+        );
+    }
+
+    // Step 3: Register & start native BGFT simultaneous download+install task (1x space, zero temp file!)
+    StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
+
+    // Immediate synchronous fallback: if Direct BGFT registration/start failed (not self-update conflict),
+    // automatically retry through 24 MB RAM Read-Ahead StreamProxy without surfacing an error!
+    bool is_self_update_conflict =
+        (meta.title_id == "PKGS00001") &&
+        (sres.error_code == static_cast<int32_t>(0x80990015) ||
+         sres.error_code == static_cast<int32_t>(0x80990088));
+
+    if (!sres.ok && !sres.already_installed && !via_proxy && !is_archive && !is_self_update_conflict) {
+        force_proxy = true;
         manifest_url = stream_proxy_.register_stream(
             task_id,
             clean_url,
@@ -976,13 +1018,13 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             meta.effective_size(),
             meta.digest_hex,
             headers,
-            prefer_direct,
-            &via_proxy
+            false,
+            &via_proxy,
+            meta.head_cache,
+            false
         );
+        sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
     }
-
-    // Step 3: Register & start native BGFT simultaneous download+install task (1x space, zero temp file!)
-    StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
 
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1015,6 +1057,7 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         it->total_bytes = meta.effective_size();
         it->supports_range = meta.supports_range;
         it->via_proxy = via_proxy;
+        it->force_proxy = force_proxy;
         it->is_archive = is_archive;
         it->archive_entry_name = archive_entry_name;
         it->archive_stored_direct = archive_stored_direct;
@@ -1028,14 +1071,14 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             stream_proxy_.unregister_stream(task_id);
             push_toast(cfg_.is_arabic() ? ("مثبّت مسبقاً: " + title) : ("Already installed: " + title));
         } else if (!sres.ok) {
-            bool is_self_update_conflict =
+            bool retry_self_update =
                 (meta.title_id == "PKGS00001") &&
                 (sres.error_code == static_cast<int32_t>(0x80990015) ||
                  sres.error_code == static_cast<int32_t>(0x80990088));
             stream_proxy_.unregister_stream(task_id);
             it->bgft_task_id = -1;
 
-            if (is_self_update_conflict) {
+            if (retry_self_update) {
                 // PS4 BGFT may refuse to overwrite the currently running foreground app;
                 // fall back cleanly to downloading the small ~10 MB update PKG and installing via AppInstUtil!
                 config::ensure_dir(cfg_.download_dir);
@@ -1056,17 +1099,20 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         } else {
             it->bgft_task_id = sres.task_id;
             it->bgft_seen_active = false;
-            it->last_polled_ms = now_steady_ms();
-            it->last_polled_bytes = 0;
+            it->reset_speed_samples(now_steady_ms(), 0);
             it->error_message.clear();
             if (is_archive) {
                 push_toast(cfg_.is_arabic()
                     ? ("فك ضغط وتثبيت مباشر (" + archive_tag + "): " + title)
                     : ("Live-Extracting & Installing (" + archive_tag + "): " + title));
+            } else if (!via_proxy) {
+                push_toast(cfg_.is_arabic()
+                    ? ("تثبيت مباشر (أغلق التطبيق أو وضع السكون للسرعة القصوى!): " + title)
+                    : ("Direct BGFT (Close app / Rest Mode for MAX speed!): " + title));
             } else {
                 push_toast(cfg_.is_arabic()
-                    ? ("جاري التحميل والتثبيت المباشر (1x): " + title)
-                    : ("Stream-Installing (1x space): " + title));
+                    ? ("جاري التثبيت عبر بروكسي الرام السريع (1x): " + title)
+                    : ("Stream-Installing via RAM Proxy (1x): " + title));
             }
         }
         save_queue_locked();
@@ -1097,6 +1143,7 @@ void DownloadManager::poll_active_streams() {
 
     int64_t now_ms = now_steady_ms();
     bool need_save = false;
+    std::vector<int32_t> bgft_to_cancel;
 
     for (const auto& ref : active) {
         StreamProgress sp = pkg_installer::get_stream_progress(ref.bgft_id);
@@ -1137,6 +1184,24 @@ void DownloadManager::poll_active_streams() {
         it->bgft_seen_active = true;
 
         if (sp.error_code != 0) {
+            // Transparent auto-fallback: if Direct BGFT (e.g. HTTPS TLS 1.3 or cert mismatch)
+            // failed before transferring any bytes, immediately retry via RAM Read-Ahead StreamProxy!
+            if (!it->via_proxy && !it->force_proxy && !it->is_archive && it->downloaded_bytes == 0) {
+                bgft_to_cancel.push_back(ref.bgft_id);
+                it->force_proxy = true;
+                it->bgft_task_id = -1;
+                it->bgft_seen_active = false;
+                it->state = TaskState::Queued;
+                it->speed_bps = 0.0;
+                it->error_message.clear();
+                push_toast(cfg_.is_arabic()
+                    ? ("تحويل تلقائي لبروكسي الرام السريع: " + it->title)
+                    : ("Auto-switching to RAM Proxy: " + it->title));
+                cv_.notify_all();
+                need_save = true;
+                continue;
+            }
+
             char buf[64];
             std::snprintf(buf, sizeof(buf), "BGFT error: 0x%08X", static_cast<uint32_t>(sp.error_code));
             it->state = TaskState::Error;
@@ -1162,24 +1227,16 @@ void DownloadManager::poll_active_streams() {
             it->install_percent = sp.local_copy_percent;
         }
 
-        // Compute smooth speed from BGFT transferred byte delta (fallback to StreamProxy telemetry)
-        if (it->last_polled_ms > 0 && now_ms > it->last_polled_ms) {
-            int64_t dt_ms = now_ms - it->last_polled_ms;
-            if (dt_ms >= 250) {
-                uint64_t dbytes = (it->downloaded_bytes > it->last_polled_bytes)
-                                      ? (it->downloaded_bytes - it->last_polled_bytes)
-                                      : 0;
-                double inst = static_cast<double>(dbytes) / (dt_ms / 1000.0);
-                if (inst <= 0.0 && it->via_proxy && pstats.speed_bps > 0.0) {
-                    inst = pstats.speed_bps;
-                }
-                it->speed_bps = (it->speed_bps > 0.0) ? (it->speed_bps * 0.6 + inst * 0.4) : inst;
-                it->last_polled_bytes = it->downloaded_bytes;
-                it->last_polled_ms = now_ms;
+        // Compute HONEST real average throughput over a 4.5s rolling window of committed BGFT bytes.
+        // Never freeze or substitute stale burst speeds when BGFT pauses or stalls!
+        if (it->last_polled_ms == 0) {
+            it->reset_speed_samples(now_ms, it->downloaded_bytes);
+        } else if (now_ms - it->last_polled_ms >= 250) {
+            it->record_speed_sample(now_ms, it->downloaded_bytes);
+            // Only during initial pre-buffering (0 bytes reported by BGFT yet), reflect active proxy speed
+            if (it->downloaded_bytes == 0 && it->via_proxy && pstats.speed_bps > 0.0) {
+                it->speed_bps = pstats.speed_bps;
             }
-        } else {
-            it->last_polled_bytes = it->downloaded_bytes;
-            it->last_polled_ms = now_ms;
         }
 
         if (sp.completed) {
@@ -1193,6 +1250,10 @@ void DownloadManager::poll_active_streams() {
             push_toast(cfg_.is_arabic() ? ("تم التثبيت بنجاح: " + it->title) : ("Installed: " + it->title));
             need_save = true;
         }
+    }
+
+    for (int32_t tid : bgft_to_cancel) {
+        pkg_installer::cancel_stream(tid);
     }
 
     if (need_save) {

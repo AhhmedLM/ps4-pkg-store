@@ -40,6 +40,7 @@ struct DownloadTask {
     TaskState state = TaskState::Queued;
     bool stream_mode = true;      // True = simultaneous download + install via BGFT (1x space, zero temp file)
     bool via_proxy = false;       // True = BGFT pulls through embedded zero-disk StreamProxy
+    bool force_proxy = false;     // True = auto-fallback from direct BGFT to RAM Read-Ahead StreamProxy
     bool is_archive = false;      // True = live-extracting .pkg from remote .zip / .rar / .7z
     std::string archive_entry_name;
     bool archive_stored_direct = false;
@@ -57,9 +58,58 @@ struct DownloadTask {
     std::string error_message;
     int64_t created_at = 0;
 
-    // Internal polling telemetry for speed computation
+    // Internal polling telemetry for accurate multi-second rolling BGFT throughput
     uint64_t last_polled_bytes = 0;
     int64_t last_polled_ms = 0;
+    struct SpeedSample {
+        int64_t ms = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr size_t kSpeedWindowCap = 20;
+    SpeedSample speed_samples[kSpeedWindowCap]{};
+    size_t speed_sample_count = 0;
+    size_t speed_sample_head = 0;
+
+    void reset_speed_samples(int64_t now_ms, uint64_t bytes) {
+        speed_sample_count = 1;
+        speed_sample_head = 1 % kSpeedWindowCap;
+        speed_samples[0] = {now_ms, bytes};
+        last_polled_ms = now_ms;
+        last_polled_bytes = bytes;
+        speed_bps = 0.0;
+    }
+
+    void record_speed_sample(int64_t now_ms, uint64_t bytes) {
+        speed_samples[speed_sample_head] = {now_ms, bytes};
+        speed_sample_head = (speed_sample_head + 1) % kSpeedWindowCap;
+        if (speed_sample_count < kSpeedWindowCap) {
+            ++speed_sample_count;
+        }
+
+        // Pick oldest sample within ~4.5 seconds for honest, jitter-free real throughput
+        size_t start_idx = (speed_sample_head + kSpeedWindowCap - speed_sample_count) % kSpeedWindowCap;
+        SpeedSample ref = speed_samples[start_idx];
+        for (size_t i = 0; i < speed_sample_count; ++i) {
+            size_t idx = (start_idx + i) % kSpeedWindowCap;
+            int64_t age = now_ms - speed_samples[idx].ms;
+            if (age <= 4500 && age >= 250) {
+                ref = speed_samples[idx];
+                break;
+            }
+        }
+
+        int64_t dt_ms = now_ms - ref.ms;
+        if (dt_ms >= 250) {
+            uint64_t dbytes = (bytes > ref.bytes) ? (bytes - ref.bytes) : 0;
+            if (dbytes == 0 && dt_ms >= 2000) {
+                speed_bps = 0.0;
+            } else {
+                speed_bps = static_cast<double>(dbytes) / (dt_ms / 1000.0);
+            }
+        }
+        last_polled_ms = now_ms;
+        last_polled_bytes = bytes;
+    }
 
     float progress_ratio() const {
         if (state == TaskState::Installed) return 1.0f;

@@ -249,6 +249,8 @@ int main(int argc, char* argv[]) {
     input.init();
 
     bool running = true;
+    uint32_t last_input_ms = SDL_GetTicks();
+    uint32_t last_render_ms = 0;
     while (running) {
         uint32_t now_ms = SDL_GetTicks();
         InputAction act = input.poll(now_ms);
@@ -256,12 +258,20 @@ int main(int argc, char* argv[]) {
             running = false;
             break;
         }
-        if (act != InputAction::None) {
+        bool had_input = (act != InputAction::None);
+        if (had_input) {
+            last_input_ms = now_ms;
             ui.handle_input(act, now_ms);
         }
 
-        ui.render(now_ms);
-        SDL_RenderPresent(renderer);
+        // During active downloads, drop idle rendering from 60 FPS -> ~4 FPS after 4s of inactivity
+        // to free PS4 Jaguar CPU/GPU & memory bus bandwidth for StreamProxy TLS + BGFT!
+        bool idle_download = !had_input && dl.has_active_download() && (now_ms - last_input_ms > 4000);
+        if (!idle_download || last_render_ms == 0 || (now_ms - last_render_ms >= 250)) {
+            ui.render(now_ms);
+            SDL_RenderPresent(renderer);
+            last_render_ms = now_ms;
+        }
         SDL_Delay(16);
     }
 

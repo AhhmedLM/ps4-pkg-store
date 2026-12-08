@@ -56,13 +56,15 @@ bool is_pkg_entry_name(const std::string& raw_name) {
 // ---------------------------------------------------------------------------
 class HttpRangeReader {
 public:
-    static constexpr size_t kChunkSize = 256 * 1024; // 256 KB read-ahead
+    static constexpr size_t kProbeChunkSize  = 256 * 1024;       // 256 KB for metadata probe
+    static constexpr size_t kStreamChunkSize = 4 * 1024 * 1024;  // 4 MB for high-speed streaming extraction
 
     HttpRangeReader(
         std::string url,
         const std::map<std::string, std::string>& headers,
-        const std::atomic<bool>* running_flag = nullptr
-    ) : headers_(headers), running_(running_flag) {
+        const std::atomic<bool>* running_flag = nullptr,
+        size_t chunk_size = kProbeChunkSize
+    ) : headers_(headers), running_(running_flag), chunk_size_(chunk_size > 0 ? chunk_size : kProbeChunkSize) {
         url_.reserve(url.size() + 16);
         for (char c : url) {
             if (c == ' ') url_ += "%20";
@@ -78,7 +80,7 @@ public:
         if (!has_ua) {
             hdr_list_ = curl_slist_append(hdr_list_, "User-Agent: PS4-PKG-Store/2.0 (OpenOrbis)");
         }
-        buf_.reserve(kChunkSize);
+        buf_.reserve(chunk_size_);
     }
 
     ~HttpRangeReader() {
@@ -237,6 +239,9 @@ private:
         curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_TIME, 30L);
         curl_easy_setopt(curl_, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl_, CURLOPT_BUFFERSIZE, 512L * 1024L);
+        curl_easy_setopt(curl_, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(curl_, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl_, CURLOPT_RANGE, range_hdr);
@@ -298,7 +303,7 @@ private:
         }
 
         std::string err;
-        uint64_t end = pos_ + kChunkSize - 1;
+        uint64_t end = pos_ + chunk_size_ - 1;
         if (!fetch_range(pos_, end, err)) {
             return -1;
         }
@@ -342,6 +347,7 @@ private:
     std::string final_url_;
     std::map<std::string, std::string> headers_;
     const std::atomic<bool>* running_ = nullptr;
+    size_t chunk_size_ = kProbeChunkSize;
     CURL* curl_ = nullptr;
     curl_slist* hdr_list_ = nullptr;
 
@@ -809,7 +815,7 @@ std::string ArchiveRollingSession::last_error() const {
 }
 
 void ArchiveRollingSession::run_extractor() {
-    HttpRangeReader reader(url_, headers_, &running_);
+    HttpRangeReader reader(url_, headers_, &running_, HttpRangeReader::kStreamChunkSize);
     std::string err;
     if (!reader.init(err)) {
         buffer_->fail(err.empty() ? "Archive HTTP init failed" : err);
@@ -1096,7 +1102,7 @@ bool stream_archive_entry(
 ) {
     if (range_len == 0) return true;
 
-    HttpRangeReader reader(url, headers, &running);
+    HttpRangeReader reader(url, headers, &running, HttpRangeReader::kStreamChunkSize);
     std::string err;
     if (!reader.init(err)) {
         if (out_error) *out_error = err;

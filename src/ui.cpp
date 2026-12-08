@@ -593,7 +593,7 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
             show_toast(tr("تم تحديث عنوان الشبكة", "Network IP refreshed"), now_ms);
         }
     } else if (tab_ == AppTab::Settings) {
-        constexpr int SETTINGS_COUNT = 7;
+        constexpr int SETTINGS_COUNT = 8;
         if (act == InputAction::Down) settings_sel_ = (settings_sel_ + 1) % SETTINGS_COUNT;
         else if (act == InputAction::Up) settings_sel_ = (settings_sel_ + SETTINGS_COUNT - 1) % SETTINGS_COUNT;
         else if (act == InputAction::Triangle) {
@@ -645,9 +645,12 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
                     cfg_.stream_install = !cfg_.stream_install;
                     break;
                 case 5:
-                    cfg_.auto_delete_after_install = !cfg_.auto_delete_after_install;
+                    cfg_.direct_https_bgft = !cfg_.direct_https_bgft;
                     break;
                 case 6:
+                    cfg_.auto_delete_after_install = !cfg_.auto_delete_after_install;
+                    break;
+                case 7:
                     cfg_.auto_resume_on_boot = !cfg_.auto_resume_on_boot;
                     break;
             }
@@ -1051,7 +1054,13 @@ void AppUI::render_downloads_tab(uint32_t) {
                                 (t.total_bytes > 0 ? config::format_bytes(t.total_bytes) : "...") +
                                 "   (" + std::to_string(pct) + "%)";
         if (t.stream_mode && t.state != TaskState::Installed) {
-            left_meta += t.via_proxy ? "   •   BGFT 1x (Proxy)" : "   •   BGFT 1x (Direct)";
+            if (t.is_archive) {
+                left_meta += "   •   BGFT 1x (Archive)";
+            } else if (t.via_proxy) {
+                left_meta += "   •   BGFT 1x (RAM Proxy)";
+            } else {
+                left_meta += "   •   BGFT 1x (Direct — Close App / Rest Mode = MAX)";
+            }
         } else if (t.supports_range && t.state != TaskState::Installed) {
             left_meta += "   •   HTTP Range";
         }
@@ -1071,6 +1080,8 @@ void AppUI::render_downloads_tab(uint32_t) {
                               static_cast<unsigned long long>(eta_sec % 60));
                 right_meta += ebuf;
             }
+        } else if (t.state == TaskState::Downloading) {
+            right_meta = (t.downloaded_bytes == 0) ? "Buffering..." : "0 B/s";
         } else if (t.state == TaskState::Installing) {
             right_meta = std::to_string(t.install_percent) + "% BGFT";
         } else if (!t.title_id.empty()) {
@@ -1354,6 +1365,8 @@ void AppUI::render_settings_tab(uint32_t) {
           cfg_.download_dir, true, false },
         { tr("التثبيت المباشر أثناء التحميل (بدون ضعف المساحة)", "Direct Stream-Install (1x Space)"),
           cfg_.stream_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.stream_install, true },
+        { tr("بث HTTPS مباشر لـ BGFT (أغلق التطبيق لأقصى سرعة)", "Direct HTTPS BGFT (Close App = MAX Speed)"),
+          cfg_.direct_https_bgft ? tr("مفعّل", "ON") : tr("بروكسي الرام", "RAM Proxy"), cfg_.direct_https_bgft, true },
         { tr("حذف ملف PKG بعد التثبيت (الوضع التقليدي)", "Auto-Delete PKG (Legacy Mode)"),
           cfg_.stream_install
               ? tr("بث مباشر", "1x Stream")
@@ -1363,7 +1376,7 @@ void AppUI::render_settings_tab(uint32_t) {
           cfg_.auto_resume_on_boot ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.auto_resume_on_boot, true }
     };
 
-    const int row_h = 84;
+    const int row_h = 80;
     const int row_gap = 12;
     for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
         int ry = y0 + i * (row_h + row_gap);
@@ -1375,9 +1388,9 @@ void AppUI::render_settings_tab(uint32_t) {
         draw_rounded_box(x0, ry, left_w, row_h, 16, focused ? theme::SURFACE_HOVER : theme::SURFACE_BASE);
         draw_rounded_border(x0, ry, left_w, row_h, 16, focused ? theme::ACCENT : theme::BORDER_DIM, focused ? 2 : 1);
 
-        draw_text(F_MD, rows[i].label, ar ? (x0 + left_w - 28) : (x0 + 28), ry + 26, theme::TEXT_PRIMARY, ar ? 2 : 0);
+        draw_text(F_MD, rows[i].label, ar ? (x0 + left_w - 28) : (x0 + 28), ry + 24, theme::TEXT_PRIMARY, ar ? 2 : 0);
 
-        int pill_w = (i == 0) ? 240 : (rows[i].is_toggle ? 156 : 380);
+        int pill_w = (i == 0) ? 240 : (rows[i].is_toggle ? 168 : 380);
         int pill_x = ar ? (x0 + 24) : (x0 + left_w - pill_w - 24);
         SDL_Color pbg = rows[i].is_toggle
             ? (rows[i].is_on ? SDL_Color{18, 52, 34, 255} : theme::SURFACE_ELEVATED)
@@ -1392,7 +1405,7 @@ void AppUI::render_settings_tab(uint32_t) {
             pbd = theme::ACCENT_BRIGHT;
         }
 
-        draw_pill(pill_x, ry + 20, pill_w, 44, pbg, pbd, F_XS, truncate_utf8(rows[i].value, 36), pfg);
+        draw_pill(pill_x, ry + 18, pill_w, 44, pbg, pbd, F_XS, truncate_utf8(rows[i].value, 36), pfg);
     }
 
     // Right Top Card: Storage Gauge

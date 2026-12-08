@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 struct PkgMetadata {
     bool valid = false;
@@ -20,6 +21,7 @@ struct PkgMetadata {
     std::string digest_hex;       // 64-char lowercase hex from PKG header offset 0xFE0..0xFFF
     std::string final_url;        // Resolved effective URL after HTTP redirects
     bool supports_range = true;
+    std::vector<uint8_t> head_cache; // First <=4 KB probed header bytes for instant RAM serving
     std::string error;
 
     uint64_t effective_size() const {

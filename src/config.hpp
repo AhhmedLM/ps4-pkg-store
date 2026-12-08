@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-constexpr const char* APP_VERSION_STR = "1.5.1";
+constexpr const char* APP_VERSION_STR = "1.6.0";
 
 struct StoreSource {
     std::string id;
@@ -17,6 +17,7 @@ struct AppConfig {
     std::string data_dir;        // /data/ps4_pkg_store on PS4
     std::string download_dir;    // /data/ps4_pkg_store/pkgs or /mnt/usb0/pkgs
     bool stream_install = true;  // True = install directly during download via BGFT (1x space, zero temp file)
+    bool direct_https_bgft = true; // True = try direct BGFT for HTTPS links (close app / Rest Mode = MAX speed; auto-falls back to RAM Proxy)
     bool auto_install = true;
     bool auto_delete_after_install = true;
     bool auto_resume_on_boot = true;

@@ -160,6 +160,9 @@ AppConfig load(const std::string& override_data_dir) {
         if (j.contains("stream_install") && j["stream_install"].is_boolean()) {
             cfg.stream_install = j["stream_install"].get<bool>();
         }
+        if (j.contains("direct_https_bgft") && j["direct_https_bgft"].is_boolean()) {
+            cfg.direct_https_bgft = j["direct_https_bgft"].get<bool>();
+        }
         if (j.contains("auto_install") && j["auto_install"].is_boolean()) {
             cfg.auto_install = j["auto_install"].get<bool>();
         }
@@ -211,6 +214,7 @@ bool save(const AppConfig& cfg) {
     j["language"] = cfg.language;
     j["download_dir"] = cfg.download_dir;
     j["stream_install"] = cfg.stream_install;
+    j["direct_https_bgft"] = cfg.direct_https_bgft;
     j["auto_install"] = cfg.auto_install;
     j["auto_delete_after_install"] = cfg.auto_delete_after_install;
     j["auto_resume_on_boot"] = cfg.auto_resume_on_boot;

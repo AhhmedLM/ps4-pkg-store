@@ -915,6 +915,7 @@ PkgMetadata probe_remote_pkg(
     meta = parse_pkg_header(ctx.buf.data(), ctx.buf.size(), ctx.total_size);
     meta.final_url = resolved_url;
     meta.supports_range = ctx.supports_range;
+    meta.head_cache = std::move(ctx.buf);
     if (meta.valid && meta.effective_size() == 0) {
         meta.error = "Could not determine PKG file size";
         meta.valid = false;

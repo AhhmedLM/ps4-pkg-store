@@ -666,6 +666,96 @@ int main() {
         std::cout << "[PASS] RollingStreamBuffer multi-block pruning, block-0 pinning & URL percent-decode\n";
     }
 
+    // 11. Test RAM Read-Ahead Single-Upstream-Connection + HTTP/1.1 Keep-Alive + 0-ms Header Cache
+    {
+        auto big_pkg = make_synthetic_pkg(2 * 1024 * 1024); // 2 MB synthetic PKG
+        RangeTestHttpServer srv(big_pkg);
+        int up_port = srv.start();
+        std::string up_url = "http://127.0.0.1:" + std::to_string(up_port) + "/big_fc.pkg";
+
+        StreamProxy proxy;
+        assert(proxy.start(18210));
+        std::vector<uint8_t> head4k(big_pkg.begin(), big_pkg.begin() + 4096);
+        bool via_proxy = false;
+        std::string stream_url = proxy.register_stream(
+            "ram_test", up_url, "big_fc.pkg", big_pkg.size(), std::string(64, '0'),
+            {}, false, &via_proxy, head4k, false
+        );
+        assert(via_proxy);
+
+        // Reuse ONE CURL* handle to verify HTTP/1.1 Keep-Alive across 16 chunked Range requests + 2 header probes!
+        CURL* c = curl_easy_init();
+        assert(c != nullptr);
+        long total_connects = 0;
+
+        auto fetch_slice = [&](size_t start, size_t end) -> std::string {
+            std::string out;
+            char rng[64];
+            std::snprintf(rng, sizeof(rng), "%zu-%zu", start, end);
+            curl_easy_setopt(c, CURLOPT_URL, stream_url.c_str());
+            curl_easy_setopt(c, CURLOPT_RANGE, rng);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_str_cb);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
+            CURLcode rc = curl_easy_perform(c);
+            long code = 0;
+            long nc = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &nc);
+            total_connects += nc;
+            assert(rc == CURLE_OK && code == 206);
+            return out;
+        };
+
+        // Probe 1: 0-4095 served in 0 ms from head_cache with ZERO upstream requests!
+        std::string p0 = fetch_slice(0, 4095);
+        assert(p0.size() == 4096 && std::memcmp(p0.data(), big_pkg.data(), 4096) == 0);
+        assert(srv.total_requests() == 0);
+
+        // Fetch entire 2 MB in 16 separate 128 KB Range requests (mimicking PS4 BGFT chunking!)
+        constexpr size_t kStep = 128 * 1024;
+        for (size_t off = 0; off < big_pkg.size(); off += kStep) {
+            size_t end = std::min(big_pkg.size() - 1, off + kStep - 1);
+            std::string chunk = fetch_slice(off, end);
+            assert(chunk.size() == (end - off + 1));
+            assert(std::memcmp(chunk.data(), big_pkg.data() + off, chunk.size()) == 0);
+        }
+
+        // Probe 2: Re-read PKG header [0..65535] after full 2 MB transfer -> still pinned in RAM!
+        std::string p1 = fetch_slice(0, 65535);
+        assert(p1.size() == 65536 && std::memcmp(p1.data(), big_pkg.data(), 65536) == 0);
+
+        // Verify Keep-Alive reused the SAME 1 loopback TCP socket across all 18 requests,
+        // AND upstream saw ONLY 1 single continuous HTTP request!
+        assert(total_connects == 1);
+        assert(srv.total_requests() == 1);
+
+        curl_easy_cleanup(c);
+        proxy.stop();
+        srv.stop();
+        std::cout << "[PASS] RAM Read-Ahead + HTTP/1.1 Keep-Alive (18 Range requests -> 1 upstream request, 1 loopback socket!)\n";
+    }
+
+    // 12. Test Honest Rolling BGFT Speed Meter (No Stale 14 MB/s Freeze on Stall!)
+    {
+        DownloadTask t;
+        t.reset_speed_samples(1000, 0);
+        // 14 MB burst in 1 second -> ~14 MB/s
+        t.record_speed_sample(2000, 14ULL * 1024 * 1024);
+        assert(t.speed_bps > 13.0 * 1024 * 1024 && t.speed_bps < 15.0 * 1024 * 1024);
+
+        // Stalls for 3 more seconds (0 new bytes) -> true 4s average drops to ~3.5 MB/s!
+        t.record_speed_sample(3000, 14ULL * 1024 * 1024);
+        t.record_speed_sample(4000, 14ULL * 1024 * 1024);
+        t.record_speed_sample(5000, 14ULL * 1024 * 1024);
+        assert(t.speed_bps > 3.0 * 1024 * 1024 && t.speed_bps < 4.0 * 1024 * 1024);
+
+        // Stalls past 4.5s window -> drops honestly to 0 B/s!
+        t.record_speed_sample(7000, 14ULL * 1024 * 1024);
+        t.record_speed_sample(9000, 14ULL * 1024 * 1024);
+        assert(t.speed_bps == 0.0);
+        std::cout << "[PASS] Honest 4.5s rolling BGFT speed meter (no stale burst speed freeze!)\n";
+    }
+
     pkg_installer::shutdown();
     curl_global_cleanup();
     std::cout << "\nALL CORE TESTS PASSED!\n";

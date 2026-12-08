@@ -91,7 +91,7 @@ void AppUpdater::worker_check() {
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "PS4-PKG-Store/1.3.0");
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "PS4-PKG-Store/1.6.0");
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, updater_write_cb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
         res = curl_easy_perform(c);
