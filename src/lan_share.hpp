@@ -100,6 +100,7 @@ private:
     thread_util::JoinableThread disc_thread_;
 
     mutable std::mutex mtx_;
+    std::mutex scan_mtx_;
     std::vector<std::string> extra_scan_dirs_;
     std::vector<LanLibraryItem> local_items_;
     std::vector<LanPeer> peers_;

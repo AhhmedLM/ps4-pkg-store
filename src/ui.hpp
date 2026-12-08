@@ -48,6 +48,7 @@ private:
         SDL_Texture* tex = nullptr;
         int w = 0;
         int h = 0;
+        uint64_t last_used_frame = 0;
     };
 
     enum FontSlot {
@@ -62,6 +63,7 @@ private:
 
     void create_matte_grain_bg();
     void clear_text_cache();
+    void prune_text_cache();
     TextEntry get_text(FontSlot slot, const std::string& utf8, SDL_Color col);
     void draw_text(FontSlot slot, const std::string& utf8, int x, int y, SDL_Color col, int align = 0); // 0=left, 1=center, 2=right
     void draw_text_clipped(FontSlot slot, const std::string& utf8, int x, int y, int max_w, SDL_Color col, int align = 0);
@@ -97,11 +99,13 @@ private:
     LanShareManager& lan_;
     AppUpdater updater_{APP_VERSION_STR};
     bool update_toast_shown_ = false;
+    bool lan_scanned_once_ = false;
 
     SDL_Renderer* r_ = nullptr;
     SDL_Texture* bg_tex_ = nullptr;
     TTF_Font* fonts_[F_COUNT] = {};
     std::unordered_map<std::string, TextEntry> text_cache_;
+    uint64_t frame_counter_ = 0;
 
     // UI State
     AppTab tab_ = AppTab::Store;

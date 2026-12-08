@@ -1026,8 +1026,9 @@ StreamProxy::StreamProxy() {
     CURLSH* sh = curl_share_init();
     if (sh) {
         auto* pair = new ShareLockPair{&share_dns_mtx_, &share_ssl_mtx_};
+        // Share DNS cache only across threads; PkgReadAheadSession already reuses its own single
+        // CURL* handle for SSL resumption, avoiding OpenOrbis mbedTLS cross-thread SSL cache UAFs!
         curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-        curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
         curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
         curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
         curl_share_setopt(sh, CURLSHOPT_USERDATA, pair);
@@ -1098,7 +1099,17 @@ void StreamProxy::stop() {
         accept_thread_.join();
     }
 
-    // Abort all active RAM read-ahead & rolling archive sessions first so blocked HTTP handlers exit immediately
+    // Wake up any detached client threads blocked in 30s Keep-Alive recv() immediately!
+    {
+        std::lock_guard<std::mutex> lk(client_fds_mtx_);
+        for (int fd : active_client_fds_) {
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR);
+            }
+        }
+    }
+
+    // Abort all active RAM read-ahead & rolling archive sessions so blocked HTTP handlers exit immediately
     std::vector<std::shared_ptr<PkgReadAheadSession>> pkg_sessions;
     std::vector<std::shared_ptr<archive_stream::ArchiveRollingSession>> arc_sessions;
     {
@@ -1120,7 +1131,7 @@ void StreamProxy::stop() {
         if (s) s->stop();
     }
 
-    for (int i = 0; i < 60 && active_workers_.load() > 0; ++i) {
+    for (int i = 0; i < 120 && active_workers_.load() > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
@@ -1362,9 +1373,9 @@ StreamStats StreamProxy::stats_for(const std::string& id) const {
 
 void StreamProxy::accept_loop() {
     while (running_.load()) {
+        if (listen_fd_ < 0 || listen_fd_ >= FD_SETSIZE) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        if (listen_fd_ < 0) break;
         FD_SET(listen_fd_, &rfds);
 
         struct timeval tv{};
@@ -1386,12 +1397,38 @@ void StreamProxy::accept_loop() {
         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 
+        // Cap concurrent detached proxy worker threads to protect PS4 thread/stack budget
+        if (active_workers_.load() >= 16) {
+            send_simple_response(cfd, 503, "Service Unavailable", "text/plain", "Proxy busy", false, false);
+            close(cfd);
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(client_fds_mtx_);
+            active_client_fds_.push_back(cfd);
+        }
+
         active_workers_.fetch_add(1);
         if (!thread_util::spawn_detached([this, cfd]() {
                 handle_client(cfd);
+                {
+                    std::lock_guard<std::mutex> lk(client_fds_mtx_);
+                    active_client_fds_.erase(
+                        std::remove(active_client_fds_.begin(), active_client_fds_.end(), cfd),
+                        active_client_fds_.end()
+                    );
+                }
                 close(cfd);
                 active_workers_.fetch_sub(1);
             })) {
+            {
+                std::lock_guard<std::mutex> lk(client_fds_mtx_);
+                active_client_fds_.erase(
+                    std::remove(active_client_fds_.begin(), active_client_fds_.end(), cfd),
+                    active_client_fds_.end()
+                );
+            }
             close(cfd);
             active_workers_.fetch_sub(1);
         }

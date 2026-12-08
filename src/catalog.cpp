@@ -57,6 +57,11 @@ CatalogManager::CatalogManager(const std::string& data_dir)
 }
 
 CatalogManager::~CatalogManager() {
+    stop();
+}
+
+void CatalogManager::stop() {
+    stop_flag_.store(true);
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -246,8 +251,8 @@ bool CatalogManager::parse_json(const std::string& json_text, std::vector<Catalo
 }
 
 void CatalogManager::fetch_async(const std::string& source_url, const std::string& source_name) {
-    if (loading_.exchange(true)) {
-        return; // already loading
+    if (stop_flag_.load() || loading_.exchange(true)) {
+        return; // already loading or stopping
     }
     worker_.start([this, source_url, source_name]() {
         worker_fetch(source_url, source_name);
@@ -264,6 +269,11 @@ void CatalogManager::worker_fetch(std::string source_url, std::string source_nam
         return;
     }
 
+    auto xfer_abort_cb = [](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+        auto* flag = static_cast<std::atomic<bool>*>(p);
+        return (flag && flag->load()) ? 1 : 0;
+    };
+
     std::string body;
     CURL* curl = curl_easy_init();
     long http_code = 0;
@@ -274,14 +284,22 @@ void CatalogManager::worker_fetch(std::string source_url, std::string source_nam
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "PS4-PKG-Store/1.0 (OpenOrbis)");
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "PS4-PKG-Store/1.6.3 (OpenOrbis)");
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_str);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, static_cast<int(*)(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)>(xfer_abort_cb));
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stop_flag_);
         res = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
         curl_easy_cleanup(curl);
+    }
+    if (stop_flag_.load()) {
+        loading_.store(false);
+        return;
     }
 
     std::vector<CatalogItem> parsed;

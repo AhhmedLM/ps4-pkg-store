@@ -18,7 +18,17 @@ extern "C" int ps4_kernel_fstatfs(int fd, void* result) __asm__("_fstatfs");
 
 using json = nlohmann::json;
 
+namespace config {
+
+std::mutex& mutex() {
+    static std::mutex m;
+    return m;
+}
+
+} // namespace config
+
 std::string AppConfig::active_source_url() const {
+    std::lock_guard<std::mutex> lk(config::mutex());
     if (sources.empty()) return "builtin://homebrew";
     int idx = active_source_index;
     if (idx < 0 || idx >= static_cast<int>(sources.size())) idx = 0;
@@ -26,6 +36,7 @@ std::string AppConfig::active_source_url() const {
 }
 
 std::string AppConfig::active_source_name() const {
+    std::lock_guard<std::mutex> lk(config::mutex());
     if (sources.empty()) return "Open Homebrew";
     int idx = active_source_index;
     if (idx < 0 || idx >= static_cast<int>(sources.size())) idx = 0;

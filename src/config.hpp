@@ -1,10 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
-constexpr const char* APP_VERSION_STR = "1.6.2";
+constexpr const char* APP_VERSION_STR = "1.6.3";
 
 struct StoreSource {
     std::string id;
@@ -32,6 +33,9 @@ struct AppConfig {
 };
 
 namespace config {
+
+// Shared mutex protecting AppConfig mutations/reads across UI, WebBridge, and LanShare threads.
+std::mutex& mutex();
 
 // Resolves base writable data directory (/data/ps4_pkg_store on PS4, ./data on Linux host).
 std::string resolve_data_dir();

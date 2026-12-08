@@ -23,6 +23,7 @@ public:
     ~AppUpdater();
 
     void check_async();
+    void stop();
     UpdateInfo snapshot() const;
 
     // Compares two semver strings like "1.3.0" and "v1.4.0". Returns >0 if b > a.
@@ -36,5 +37,6 @@ private:
     mutable std::mutex mtx_;
     UpdateInfo info_;
     std::atomic<bool> checking_{false};
+    std::atomic<bool> stop_flag_{false};
     thread_util::JoinableThread worker_;
 };

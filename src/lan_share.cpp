@@ -116,7 +116,6 @@ LanShareManager::~LanShareManager() {
 void LanShareManager::start(int discovery_port) {
     if (running_.load()) return;
     discovery_port_ = discovery_port;
-    scan_local_pkgs();
 
     if (discovery_port_ > 0) {
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -163,8 +162,15 @@ void LanShareManager::add_extra_scan_dir(const std::string& dir) {
 }
 
 void LanShareManager::scan_local_pkgs() {
+    std::lock_guard<std::mutex> scan_lk(scan_mtx_);
+    std::string dl_dir;
+    {
+        std::lock_guard<std::mutex> clk(config::mutex());
+        dl_dir = cfg_.download_dir;
+    }
+
     std::vector<std::string> dirs;
-    dirs.push_back(cfg_.download_dir);
+    if (!dl_dir.empty()) dirs.push_back(dl_dir);
     dirs.push_back("/data/pkg");
     dirs.push_back("/mnt/usb0");
     dirs.push_back("/mnt/usb0/ps4_pkg_store");
@@ -172,6 +178,22 @@ void LanShareManager::scan_local_pkgs() {
         std::lock_guard<std::mutex> lk(mtx_);
         for (const auto& d : extra_scan_dirs_) dirs.push_back(d);
     }
+
+    // Collect actively downloading/installing Title IDs so we never read half-written /user/app PKGs!
+    auto tasks_snap = dl_.tasks_snapshot();
+    std::vector<std::string> active_tids;
+    for (const auto& t : tasks_snap) {
+        if ((t.state == TaskState::Downloading || t.state == TaskState::Installing) && !t.title_id.empty()) {
+            active_tids.push_back(t.title_id);
+        }
+    }
+    auto is_tid_active = [&](const char* name) -> bool {
+        if (!name) return false;
+        for (const auto& tid : active_tids) {
+            if (tid == name) return true;
+        }
+        return false;
+    };
 
     std::vector<std::string> candidate_files;
     auto collect_dir = [&](const std::string& dir) {
@@ -195,7 +217,7 @@ void LanShareManager::scan_local_pkgs() {
         DIR* d = opendir(root_dir.c_str());
         if (!d) return;
         while (struct dirent* ent = readdir(d)) {
-            if (ent->d_name[0] == '.') continue;
+            if (ent->d_name[0] == '.' || is_tid_active(ent->d_name)) continue;
             std::string p = root_dir + "/" + ent->d_name + "/" + pkg_name;
             struct stat st{};
             if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x100) {
@@ -208,7 +230,7 @@ void LanShareManager::scan_local_pkgs() {
         DIR* d = opendir(root_dir.c_str());
         if (!d) return;
         while (struct dirent* ent = readdir(d)) {
-            if (ent->d_name[0] == '.') continue;
+            if (ent->d_name[0] == '.' || is_tid_active(ent->d_name)) continue;
             std::string tid_dir = root_dir + "/" + ent->d_name;
             DIR* sub = opendir(tid_dir.c_str());
             if (!sub) continue;
@@ -280,7 +302,7 @@ void LanShareManager::scan_local_pkgs() {
     }
 
     // Also include recent/active URL tasks from DownloadManager so another PS4 can pull them easily
-    for (const auto& t : dl_.tasks_snapshot()) {
+    for (const auto& t : tasks_snap) {
         if (t.url.rfind("http://", 0) != 0 && t.url.rfind("https://", 0) != 0) continue;
         // Avoid duplicating local-pkg URLs
         if (t.url.find("/local-pkg/") != std::string::npos) continue;
@@ -313,15 +335,23 @@ std::vector<LanPeer> LanShareManager::peers_snapshot() const {
 void LanShareManager::broadcast_beacon_locked(int udp_fd, bool is_probe) {
     if (udp_fd < 0 || discovery_port_ <= 0) return;
 
+    std::string dl_dir;
+    int wb_port = 8080;
+    {
+        std::lock_guard<std::mutex> clk(config::mutex());
+        dl_dir = cfg_.download_dir;
+        wb_port = cfg_.web_bridge_port;
+    }
+
     uint64_t free_b = 0, total_b = 0;
-    config::get_disk_space(cfg_.download_dir, free_b, total_b);
+    config::get_disk_space(dl_dir, free_b, total_b);
     std::string my_ip = pkg_installer::get_local_ip();
 
     json j = {
         {"app", "ps4_pkg_store"},
         {"probe", is_probe},
         {"ip", my_ip},
-        {"port", cfg_.web_bridge_port},
+        {"port", wb_port},
         {"stream_port", dl_.stream_proxy_port()},
         {"name", "PS4 (" + my_ip + ")"},
         {"shared_count", static_cast<int>(local_items_.size())},
@@ -398,7 +428,6 @@ void LanShareManager::upsert_peer_from_json(const std::string& json_str, const s
 
 void LanShareManager::discovery_loop() {
     auto last_bcast = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto last_scan = std::chrono::steady_clock::now();
 
     while (running_.load()) {
         auto now = std::chrono::steady_clock::now();
@@ -419,12 +448,7 @@ void LanShareManager::discovery_loop() {
             last_bcast = now;
         }
 
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_scan).count() >= 20) {
-            scan_local_pkgs();
-            last_scan = now;
-        }
-
-        if (udp_fd_ >= 0) {
+        if (udp_fd_ >= 0 && udp_fd_ < FD_SETSIZE) {
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(udp_fd_, &rfds);

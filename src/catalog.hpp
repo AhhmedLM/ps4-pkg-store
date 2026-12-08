@@ -38,6 +38,7 @@ public:
 
     // Starts an asynchronous fetch of the given catalog URL (or "builtin://homebrew").
     void fetch_async(const std::string& source_url, const std::string& source_name);
+    void stop();
 
     // Synchronous parser helper (used in unit tests and offline parsing).
     static bool parse_json(const std::string& json_text, std::vector<CatalogItem>& out_items, std::string& out_error);
@@ -60,5 +61,6 @@ private:
     std::string active_name_;
     std::string status_msg_;
     std::atomic<bool> loading_{false};
+    std::atomic<bool> stop_flag_{false};
     thread_util::JoinableThread worker_;
 };

@@ -44,6 +44,11 @@ AppUpdater::AppUpdater(std::string current_version, std::string repo)
 }
 
 AppUpdater::~AppUpdater() {
+    stop();
+}
+
+void AppUpdater::stop() {
+    stop_flag_.store(true);
     worker_.join();
 }
 
@@ -58,7 +63,7 @@ int AppUpdater::compare_versions(const std::string& a, const std::string& b) {
 }
 
 void AppUpdater::check_async() {
-    if (checking_.exchange(true)) return;
+    if (stop_flag_.load() || checking_.exchange(true)) return;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         info_.checking = true;
@@ -78,6 +83,11 @@ void AppUpdater::worker_check() {
     long http_code = 0;
     CURLcode res = CURLE_FAILED_INIT;
 
+    auto xfer_abort_cb = [](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+        auto* flag = static_cast<std::atomic<bool>*>(p);
+        return (flag && flag->load()) ? 1 : 0;
+    };
+
     CURL* c = curl_easy_init();
     if (c) {
         struct curl_slist* hdrs = nullptr;
@@ -91,13 +101,20 @@ void AppUpdater::worker_check() {
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "PS4-PKG-Store/1.6.2");
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "PS4-PKG-Store/1.6.3");
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, updater_write_cb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, static_cast<int(*)(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)>(xfer_abort_cb));
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &stop_flag_);
         res = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
+    }
+    if (stop_flag_.load()) {
+        checking_.store(false);
+        return;
     }
 
     UpdateInfo out;

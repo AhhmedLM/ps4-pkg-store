@@ -155,10 +155,13 @@ private:
     std::atomic<int> active_workers_{0};
     thread_util::JoinableThread accept_thread_;
 
-    void* curl_share_ = nullptr; // Shared CURLSH* (DNS + SSL session cache)
+    void* curl_share_ = nullptr; // Shared CURLSH* (DNS cache)
     void* curl_share_locks_ = nullptr;
     mutable std::mutex share_dns_mtx_;
     mutable std::mutex share_ssl_mtx_;
+
+    mutable std::mutex client_fds_mtx_;
+    std::vector<int> active_client_fds_;
 
     mutable std::mutex mtx_;
     std::mutex archive_decode_mtx_; // Serializes fallback decoders if cache_dir_ is unset

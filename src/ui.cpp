@@ -129,6 +129,7 @@ bool AppUI::init(SDL_Renderer* renderer, const std::string& assets_dir) {
 }
 
 void AppUI::shutdown() {
+    updater_.stop();
     clear_text_cache();
     if (bg_tex_) {
         SDL_DestroyTexture(bg_tex_);
@@ -198,29 +199,54 @@ void AppUI::clear_text_cache() {
     text_cache_.clear();
 }
 
-AppUI::TextEntry AppUI::get_text(FontSlot slot, const std::string& utf8, SDL_Color col) {
-    if (utf8.empty() || !fonts_[slot]) return {};
+void AppUI::prune_text_cache() {
+    // Only called at the VERY START of AppUI::render() before any SDL_RenderCopy in the new frame!
+    // Never destroys textures used in the last 4 frames so PS4 Piglet GLES2 command buffers never
+    // reference a freed GL texture (major cause of CE-34878-0 crashes during active downloads!).
+    if (text_cache_.size() <= 140) return;
 
-    // Keep text cache bounded cleanly for PS4 VRAM
-    if (text_cache_.size() > 360) {
-        clear_text_cache();
+    for (auto it = text_cache_.begin(); it != text_cache_.end(); ) {
+        if (frame_counter_ >= it->second.last_used_frame + 4) {
+            if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+            it = text_cache_.erase(it);
+        } else {
+            ++it;
+        }
     }
+}
+
+AppUI::TextEntry AppUI::get_text(FontSlot slot, const std::string& utf8, SDL_Color col) {
+    if (utf8.empty() || !fonts_[slot] || !r_) return {};
+
+    // Clamp overly long dynamic strings (e.g. long URLs/errors) so TTF_RenderUTF8_Blended
+    // NEVER exceeds PS4 Piglet GLES2's 4096px GL_MAX_TEXTURE_SIZE limit!
+    std::string safe_utf8 = (utf8.size() > 240) ? truncate_utf8(utf8, 140) : utf8;
 
     char key_hdr[32];
     std::snprintf(key_hdr, sizeof(key_hdr), "%d|%02X%02X%02X%02X|", static_cast<int>(slot), col.r, col.g, col.b, col.a);
-    std::string key = std::string(key_hdr) + utf8;
+    std::string key = std::string(key_hdr) + safe_utf8;
 
     auto it = text_cache_.find(key);
-    if (it != text_cache_.end()) return it->second;
+    if (it != text_cache_.end()) {
+        it->second.last_used_frame = frame_counter_;
+        return it->second;
+    }
 
-    std::string shaped = arabic::shape_for_render(utf8);
+    std::string shaped = arabic::shape_for_render(safe_utf8);
+    if (shaped.empty()) return {};
     SDL_Surface* surf = TTF_RenderUTF8_Blended(fonts_[slot], shaped.c_str(), col);
     if (!surf) return {};
 
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(r_, surf);
-    TextEntry entry{tex, surf->w, surf->h};
+    SDL_Texture* tex = nullptr;
+    int sw = surf->w;
+    int sh = surf->h;
+    if (sw > 0 && sh > 0 && sw <= 3840 && sh <= 1024) {
+        tex = SDL_CreateTextureFromSurface(r_, surf);
+    }
     SDL_FreeSurface(surf);
+    if (!tex) return {};
 
+    TextEntry entry{tex, sw, sh, frame_counter_};
     text_cache_[key] = entry;
     return entry;
 }
@@ -627,19 +653,38 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
                     cfg_.language = cfg_.is_arabic() ? "en" : "ar";
                     break;
                 case 2: // Active Store Source
-                    if (!cfg_.sources.empty()) {
-                        int sz = static_cast<int>(cfg_.sources.size());
-                        cfg_.active_source_index = (cfg_.active_source_index + sz + delta) % sz;
-                        catalog_.fetch_async(cfg_.active_source_url(), cfg_.active_source_name());
+                    {
+                        std::string surl, sname;
+                        bool changed = false;
+                        {
+                            std::lock_guard<std::mutex> clk(config::mutex());
+                            if (!cfg_.sources.empty()) {
+                                int sz = static_cast<int>(cfg_.sources.size());
+                                cfg_.active_source_index = (cfg_.active_source_index + sz + delta) % sz;
+                                surl = cfg_.sources[cfg_.active_source_index].url;
+                                sname = cfg_.sources[cfg_.active_source_index].name;
+                                changed = true;
+                            }
+                        }
+                        if (changed) {
+                            catalog_.fetch_async(surl, sname);
+                        }
                     }
                     break;
                 case 3: // Storage location (Internal HDD vs USB0)
-                    if (cfg_.download_dir.find("/mnt/usb0") != std::string::npos) {
-                        cfg_.download_dir = cfg_.data_dir + "/pkgs";
-                    } else {
-                        cfg_.download_dir = "/mnt/usb0/ps4_pkg_store";
+                    {
+                        std::string new_dir;
+                        {
+                            std::lock_guard<std::mutex> clk(config::mutex());
+                            if (cfg_.download_dir.find("/mnt/usb0") != std::string::npos) {
+                                cfg_.download_dir = cfg_.data_dir + "/pkgs";
+                            } else {
+                                cfg_.download_dir = "/mnt/usb0/ps4_pkg_store";
+                            }
+                            new_dir = cfg_.download_dir;
+                        }
+                        config::ensure_dir(new_dir);
                     }
-                    config::ensure_dir(cfg_.download_dir);
                     break;
                 case 4:
                     cfg_.stream_install = !cfg_.stream_install;
@@ -654,16 +699,34 @@ void AppUI::handle_input(InputAction act, uint32_t now_ms) {
                     cfg_.auto_resume_on_boot = !cfg_.auto_resume_on_boot;
                     break;
             }
-            config::save(cfg_);
+            {
+                std::lock_guard<std::mutex> clk(config::mutex());
+                config::save(cfg_);
+            }
             show_toast(tr("تم حفظ الإعدادات", "Settings saved"), now_ms);
         }
     }
 }
 
 void AppUI::render(uint32_t now_ms) {
+    ++frame_counter_;
+    // Safe frame-boundary eviction: NEVER destroys textures mid-frame while Piglet GLES2 batches are active!
+    prune_text_cache();
+
+    // Lazy one-time LAN library scan only when the user actually opens the LAN tab
+    if (tab_ == AppTab::Lan && !lan_scanned_once_) {
+        lan_scanned_once_ = true;
+        lan_.scan_local_pkgs();
+    }
+
     // Periodic disk space & toast poll
     if (now_ms - last_disk_check_ms_ > 5000 || last_disk_check_ms_ == 0) {
-        config::get_disk_space(cfg_.download_dir, cached_free_bytes_, cached_total_bytes_);
+        std::string dl_dir;
+        {
+            std::lock_guard<std::mutex> clk(config::mutex());
+            dl_dir = cfg_.download_dir;
+        }
+        config::get_disk_space(dl_dir, cached_free_bytes_, cached_total_bytes_);
         last_disk_check_ms_ = now_ms;
     }
     std::string dl_toast = dl_.last_toast();
@@ -1374,6 +1437,12 @@ void AppUI::render_settings_tab(uint32_t) {
         upd_highlight = true;
     }
 
+    std::string dl_dir_display;
+    {
+        std::lock_guard<std::mutex> clk(config::mutex());
+        dl_dir_display = cfg_.download_dir;
+    }
+
     std::vector<SettingRow> rows = {
         { tr("تحديث التطبيق من GitHub (Check Update)", "Check App Update (GitHub)"),
           upd_val, upd_highlight, true },
@@ -1382,7 +1451,7 @@ void AppUI::render_settings_tab(uint32_t) {
         { tr("مصدر المعرض النشط", "Active Store Catalog"),
           cfg_.active_source_name(), true, false },
         { tr("مسار الحفظ الاحتياطي (عند إيقاف البث)", "Fallback Storage Path (Legacy Mode)"),
-          cfg_.download_dir, true, false },
+          dl_dir_display, true, false },
         { tr("التثبيت المباشر أثناء التحميل (بدون ضعف المساحة)", "Direct Stream-Install (1x Space)"),
           cfg_.stream_install ? tr("مفعّل", "ON") : tr("معطّل", "OFF"), cfg_.stream_install, true },
         { tr("بث HTTPS مباشر لـ BGFT (أغلق التطبيق لأقصى سرعة)", "Direct HTTPS BGFT (Close App = MAX Speed)"),

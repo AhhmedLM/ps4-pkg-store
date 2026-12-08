@@ -24,9 +24,14 @@ void send_http_response(int fd, int status_code, const char* status_text, const 
         << "Cache-Control: no-store\r\n\r\n"
         << body;
     std::string resp = oss.str();
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
     size_t sent = 0;
     while (sent < resp.size()) {
-        ssize_t n = send(fd, resp.data() + sent, resp.size() - sent, 0);
+        ssize_t n = send(fd, resp.data() + sent, resp.size() - sent, flags);
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
     }
@@ -138,9 +143,9 @@ std::string WebBridgeServer::url() const {
 
 void WebBridgeServer::accept_loop() {
     while (running_.load()) {
+        if (listen_fd_ < 0 || listen_fd_ >= FD_SETSIZE) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        if (listen_fd_ < 0) break;
         FD_SET(listen_fd_, &rfds);
 
         struct timeval tv{};
@@ -153,6 +158,10 @@ void WebBridgeServer::accept_loop() {
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
         if (client_fd >= 0) {
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
             handle_client(client_fd);
             close(client_fd);
         }
@@ -328,12 +337,15 @@ void WebBridgeServer::handle_client(int client_fd) {
             }
             if (name.empty()) name = "Custom Catalog";
             StoreSource src;
-            src.id = "custom_" + std::to_string(cfg_.sources.size() + 1);
-            src.name = name;
-            src.url = url;
-            cfg_.sources.push_back(src);
-            cfg_.active_source_index = static_cast<int>(cfg_.sources.size()) - 1;
-            config::save(cfg_);
+            {
+                std::lock_guard<std::mutex> lk(config::mutex());
+                src.id = "custom_" + std::to_string(cfg_.sources.size() + 1);
+                src.name = name;
+                src.url = url;
+                cfg_.sources.push_back(src);
+                cfg_.active_source_index = static_cast<int>(cfg_.sources.size()) - 1;
+                config::save(cfg_);
+            }
             catalog_.fetch_async(src.url, src.name);
             send_http_response(client_fd, 200, "OK", "application/json", R"({"ok":true})");
         } catch (...) {
@@ -346,8 +358,20 @@ void WebBridgeServer::handle_client(int client_fd) {
 }
 
 std::string WebBridgeServer::build_status_json() const {
+    std::string dl_dir;
+    bool stream_inst = true;
+    json sources_arr = json::array();
+    {
+        std::lock_guard<std::mutex> lk(config::mutex());
+        dl_dir = cfg_.download_dir;
+        stream_inst = cfg_.stream_install;
+        for (const auto& s : cfg_.sources) {
+            sources_arr.push_back({{"id", s.id}, {"name", s.name}, {"url", s.url}});
+        }
+    }
+
     uint64_t free_b = 0, total_b = 0;
-    config::get_disk_space(cfg_.download_dir, free_b, total_b);
+    config::get_disk_space(dl_dir, free_b, total_b);
 
     json tasks_arr = json::array();
     for (const auto& t : dl_.tasks_snapshot()) {
@@ -367,16 +391,11 @@ std::string WebBridgeServer::build_status_json() const {
         });
     }
 
-    json sources_arr = json::array();
-    for (const auto& s : cfg_.sources) {
-        sources_arr.push_back({{"id", s.id}, {"name", s.name}, {"url", s.url}});
-    }
-
     json out = {
         {"ok", true},
         {"ip", pkg_installer::get_local_ip()},
         {"port", port_},
-        {"stream_install", cfg_.stream_install},
+        {"stream_install", stream_inst},
         {"stream_proxy_port", dl_.stream_proxy_port()},
         {"free_space", config::format_bytes(free_b)},
         {"total_space", config::format_bytes(total_b)},

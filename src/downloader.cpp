@@ -347,11 +347,19 @@ std::string DownloadManager::enqueue(
     task.title = title.empty() ? "PS4 Package" : title;
     task.title_id = title_id;
     task.url = url;
-    task.stream_mode = cfg_.stream_install;
+    // Self-updating the currently running foreground app (PKGS00001) is ~10 MB and much safer
+    // as a clean local download -> local BGFT install than streaming over the live app!
+    bool is_self_update = (title_id == "PKGS00001");
+    task.stream_mode = cfg_.stream_install && !is_self_update;
     if (!task.stream_mode) {
-        config::ensure_dir(cfg_.download_dir);
-        task.part_path = cfg_.download_dir + "/" + task.id + ".pkg.part";
-        task.final_path = cfg_.download_dir + "/" + task.id + ".pkg";
+        std::string dl_dir;
+        {
+            std::lock_guard<std::mutex> clk(config::mutex());
+            dl_dir = cfg_.download_dir;
+        }
+        config::ensure_dir(dl_dir);
+        task.part_path = dl_dir + "/" + task.id + ".pkg.part";
+        task.final_path = dl_dir + "/" + task.id + ".pkg";
     }
     task.custom_headers = headers;
     task.state = TaskState::Queued;
@@ -1093,10 +1101,15 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             if (retry_self_update) {
                 // PS4 BGFT may refuse to overwrite the currently running foreground app;
                 // fall back cleanly to downloading the small ~10 MB update PKG and installing via AppInstUtil!
-                config::ensure_dir(cfg_.download_dir);
+                std::string dl_dir;
+                {
+                    std::lock_guard<std::mutex> clk(config::mutex());
+                    dl_dir = cfg_.download_dir;
+                }
+                config::ensure_dir(dl_dir);
                 it->stream_mode = false;
-                it->part_path = cfg_.download_dir + "/" + it->id + ".pkg.part";
-                it->final_path = cfg_.download_dir + "/" + it->id + ".pkg";
+                it->part_path = dl_dir + "/" + it->id + ".pkg.part";
+                it->final_path = dl_dir + "/" + it->id + ".pkg";
                 it->state = TaskState::Queued;
                 it->error_message.clear();
                 cv_.notify_all();
@@ -1334,7 +1347,12 @@ void DownloadManager::process_download(const std::string& task_id) {
         save_queue_locked();
     }
 
-    config::ensure_dir(cfg_.download_dir);
+    std::string dl_dir;
+    {
+        std::lock_guard<std::mutex> clk(config::mutex());
+        dl_dir = cfg_.download_dir;
+    }
+    config::ensure_dir(dl_dir);
     uint64_t resume_offset = get_file_size(part_path);
 
     CurlWriteContext ctx;

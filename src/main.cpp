@@ -277,6 +277,7 @@ int main(int argc, char* argv[]) {
 
     input.shutdown();
     ui.shutdown();
+    catalog.stop();
     bridge.stop();
     lan.stop();
     dl.stop();
