@@ -733,9 +733,12 @@ PkgMetadata parse_pkg_header(const uint8_t* hdr, size_t len, uint64_t fallback_t
     meta.content_type = read_be32(hdr + 0x74);
     meta.content_flags = read_be32(hdr + 0x78);
 
-    // Patch flag bits (from flatz PS4 RPI)
-    constexpr uint32_t kPatchFlagsMask = 0x00100000U | 0x40000000U | 0x41000000U | 0x60000000U;
-    meta.is_patch = (meta.content_type == 0x1E) || ((meta.content_flags & kPatchFlagsMask) != 0);
+    // Patch flag bits (verified against cy33hc/ps4-ezremote-client installer.h)
+    meta.is_patch = (meta.content_type == 0x1E) ||
+                    ((meta.content_flags & 0x00100000U) != 0) ||
+                    ((meta.content_flags & 0x40000000U) != 0) ||
+                    ((meta.content_flags & 0x41000000U) == 0x41000000U) ||
+                    ((meta.content_flags & 0x60000000U) == 0x60000000U);
 
     switch (meta.content_type) {
         case 0x1B: meta.package_type_str = "PS4AC"; break; // Add-on / DLC / Theme
@@ -927,7 +930,8 @@ StreamInstallResult register_and_start_stream(
     const PkgMetadata& meta,
     const std::string& manifest_url,
     const std::string& display_title,
-    const std::string& icon_path
+    const std::string& icon_path,
+    bool allow_uninstall
 ) {
     StreamInstallResult res;
     if (!meta.valid || manifest_url.empty()) {
@@ -938,6 +942,9 @@ StreamInstallResult register_and_start_stream(
     }
 
     std::string title = display_title.empty() ? meta.title_id : display_title;
+    if (title.size() > 120) {
+        title.resize(120);
+    }
 
 #if defined(__PS4__) || defined(__ORBIS__)
     init();
@@ -951,26 +958,49 @@ StreamInstallResult register_and_start_stream(
     }
 
     int32_t user_id = get_foreground_user_id();
+    uint64_t bgft_pkg_size = (meta.header_pkg_size > 0) ? meta.header_pkg_size : meta.effective_size();
 
-    auto try_register = [&](uint32_t opt_flags, bool force_debug_pkg, BgftTaskId& out_id) -> int32_t {
+    auto clear_stale_bgft_tasks = [&]() -> bool {
+        bool cleared = false;
+        const int32_t subtypes[4] = {
+            BGFT_SUB_TYPE_GAME,
+            BGFT_SUB_TYPE_GAME_PATCH,
+            BGFT_SUB_TYPE_GAME_AC,
+            BGFT_SUB_TYPE_GAME_LICENSE
+        };
+        for (int32_t st : subtypes) {
+            BgftTaskId old_tid = -1;
+            if (sceBgftServiceDownloadFindTaskByContentId(meta.content_id.c_str(), st, &old_tid) == 0 && old_tid >= 0) {
+                sceBgftServiceDownloadStopTask(old_tid);
+                sceBgftServiceIntDownloadUnregisterTask(old_tid);
+                cleared = true;
+            }
+        }
+        if (cleared) {
+            sceKernelUsleep(150000); // Allow BGFT daemon to finish unregistering old task
+        }
+        return cleared;
+    };
+
+    auto try_register = [&](uint32_t opt_flags, bool use_debug_pkg, BgftTaskId& out_id) -> int32_t {
         BgftDownloadParam params{};
         params.userId = user_id;
         params.entitlementType = 5;
         params.id = meta.content_id.c_str();
         params.contentUrl = manifest_url.c_str();
-        params.contentExUrl = "";
+        params.contentExUrl = nullptr;
         params.contentName = title.c_str();
         params.iconPath = icon_path.empty() ? "" : icon_path.c_str();
-        params.skuId = "";
+        params.skuId = nullptr;
         params.option = opt_flags;
         params.playgoScenarioId = "0";
-        params.releaseDate = "";
+        params.releaseDate = nullptr;
         params.packageType = meta.package_type_str.c_str();
         params.packageSubType = "";
-        params.packageSize = meta.effective_size();
+        params.packageSize = bgft_pkg_size;
 
         out_id = -1;
-        if (meta.is_patch || force_debug_pkg) {
+        if (use_debug_pkg) {
             return sceBgftServiceIntDebugDownloadRegisterPkg(&params, &out_id);
         }
         return sceBgftServiceIntDownloadRegisterTask(&params, &out_id);
@@ -978,31 +1008,45 @@ StreamInstallResult register_and_start_stream(
 
     constexpr int32_t BGFT_ERR_CONFLICT = static_cast<int32_t>(0x80990015);
     BgftTaskId task_id = -1;
-    // Standard BGFT option (matching ezRemote Client & PS4-Games-Installer — FORCE_UPDATE 0x8 triggers 0x80990015!)
     uint32_t base_opts = BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
-    int32_t rc = try_register(base_opts, false, task_id);
 
-    // If BGFT returned 0x80990015 or 0x80990088 (already installed / overwrite conflict),
-    // first retry with sceBgftServiceIntDebugDownloadRegisterPkg which permits in-place updates!
-    if ((rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) && !meta.is_patch) {
-        rc = try_register(base_opts, true, task_id);
+    // 1. Proactively remove any leftover/paused BGFT task for the exact same Content ID
+    //    (prevents 0x80990015 duplicate task error when re-downloading or retrying!)
+    clear_stale_bgft_tasks();
+
+    int32_t rc = try_register(base_opts, meta.is_patch, task_id);
+
+    // 2. If 0x80990015 / 0x80990088, try alternate registration API & option flags
+    if (rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) {
+        rc = try_register(base_opts, !meta.is_patch, task_id);
+    }
+    if (rc == BGFT_ERR_CONFLICT) {
+        rc = try_register(BGFT_TASK_OPT_NONE, meta.is_patch, task_id);
+    }
+    if (rc == BGFT_ERR_CONFLICT) {
+        rc = try_register(BGFT_TASK_OPT_NONE, !meta.is_patch, task_id);
     }
 
-    if (rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT) {
-        // Seamlessly remove ONLY the conflicting old patch/DLC/app binary (save data is NEVER touched)
-        // so installing a newer version or update never requires manually deleting the old one!
+    // 3. If still conflicting and uninstalling old binary is permitted, remove conflicting installed
+    //    app/patch/DLC (save data is NEVER touched), clear any stale BGFT task, and retry!
+    if (allow_uninstall && (rc == BGFT_ERR_ALREADY_INSTALLED || rc == BGFT_ERR_CONFLICT)) {
         if (meta.is_patch && g_appinst_ready && !meta.title_id.empty()) {
             sceAppInstUtilAppUnInstallPat(meta.title_id.c_str());
+            clear_stale_bgft_tasks();
             rc = try_register(base_opts, true, task_id);
+            if (rc == BGFT_ERR_CONFLICT) rc = try_register(base_opts, false, task_id);
         } else if (meta.content_type == 0x1B && g_appinst_ready &&
                    meta.content_id.size() >= 36 && !meta.title_id.empty()) {
             std::string label = meta.content_id.substr(20, 16);
             sceAppInstUtilAppUnInstallAddcont(meta.title_id.c_str(), label.c_str());
+            clear_stale_bgft_tasks();
             rc = try_register(base_opts, false, task_id);
         } else if (!meta.is_patch && g_appinst_ready &&
                    !meta.title_id.empty() && meta.title_id != "PKGS00001") {
             sceAppInstUtilAppUnInstall(meta.title_id.c_str());
+            clear_stale_bgft_tasks();
             rc = try_register(base_opts, false, task_id);
+            if (rc == BGFT_ERR_CONFLICT) rc = try_register(base_opts, true, task_id);
         }
 
         if (rc == BGFT_ERR_ALREADY_INSTALLED && meta.title_id != "PKGS00001") {
@@ -1015,8 +1059,12 @@ StreamInstallResult register_and_start_stream(
     }
 
     if (rc != 0 || task_id < 0) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "BGFT register error: 0x%08X", static_cast<uint32_t>(rc));
+        char buf[96];
+        if (rc == BGFT_ERR_CONFLICT) {
+            std::snprintf(buf, sizeof(buf), "BGFT register error: 0x80990015 (clear PS4 Downloads / check base game)");
+        } else {
+            std::snprintf(buf, sizeof(buf), "BGFT register error: 0x%08X", static_cast<uint32_t>(rc));
+        }
         res.ok = false;
         res.error_code = rc;
         res.message = buf;

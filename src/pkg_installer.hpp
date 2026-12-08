@@ -86,7 +86,8 @@ StreamInstallResult register_and_start_stream(
     const PkgMetadata& meta,
     const std::string& manifest_url,
     const std::string& display_title,
-    const std::string& icon_path = ""
+    const std::string& icon_path = "",
+    bool allow_uninstall = true
 );
 
 // Queries live progress of an active BGFT streaming install task.

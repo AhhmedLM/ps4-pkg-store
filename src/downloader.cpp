@@ -972,16 +972,27 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         via_proxy = true;
     } else {
         // Smart Direct BGFT routing:
-        // If resolved URL is <=900 chars with no custom headers (and either plain http:// or
-        // https:// when direct_https_bgft is enabled), pass directly to PS4 BGFT so the user
-        // can CLOSE the app or enter Rest Mode for full unthrottled official-Store speed!
-        // If PS4 BGFT rejects the direct URL (e.g. TLS 1.3-only or cert issue), we transparently
-        // fall back to the 24 MB RAM Read-Ahead StreamProxy!
+        // If resolved URL is <=900 chars with no custom headers:
+        // - Plain http:// always goes direct (even after redirects!)
+        // - Direct https:// (when enabled) is used only for explicit .pkg URLs (so extensionless
+        //   cloud APIs like Pixeldrain /api/file/xxx go cleanly through our 24 MB RAM Read-Ahead Proxy
+        //   as http://127.0.0.1:8081/stream/<id>.pkg without BGFT URL-validation rejections!).
         std::string resolved = meta.final_url.empty() ? clean_url : meta.final_url;
         bool short_url = !resolved.empty() && resolved.size() <= 900;
         bool final_is_http = short_url && (resolved.rfind("http://", 0) == 0);
-        bool final_is_https = short_url && (resolved.rfind("https://", 0) == 0);
-        bool allow_direct_https = cfg_.direct_https_bgft && final_is_https;
+        auto has_pkg_path_ext = [](const std::string& u) -> bool {
+            std::string p = u;
+            auto h = p.find('#');
+            if (h != std::string::npos) p.resize(h);
+            auto q = p.find('?');
+            if (q != std::string::npos) p.resize(q);
+            if (p.size() < 4) return false;
+            std::string tail = p.substr(p.size() - 4);
+            for (char& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return tail == ".pkg";
+        };
+        bool final_is_https_pkg = short_url && (resolved.rfind("https://", 0) == 0) && has_pkg_path_ext(resolved);
+        bool allow_direct_https = cfg_.direct_https_bgft && final_is_https_pkg;
         bool prefer_direct = !force_proxy && headers.empty() && (final_is_http || allow_direct_https);
         std::string reg_url = prefer_direct ? resolved : clean_url;
 
@@ -1000,7 +1011,8 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
     }
 
     // Step 3: Register & start native BGFT simultaneous download+install task (1x space, zero temp file!)
-    StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
+    // On speculative Direct BGFT attempts, set allow_uninstall=false so we try RAM Proxy before uninstalling anything.
+    StreamInstallResult sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "", via_proxy);
 
     // Immediate synchronous fallback: if Direct BGFT registration/start failed (not self-update conflict),
     // automatically retry through 24 MB RAM Read-Ahead StreamProxy without surfacing an error!
@@ -1023,7 +1035,7 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
             meta.head_cache,
             false
         );
-        sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "");
+        sres = pkg_installer::register_and_start_stream(meta, manifest_url, title, "", true);
     }
 
     {
