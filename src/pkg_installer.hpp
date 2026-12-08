@@ -102,6 +102,9 @@ bool cancel_stream(int32_t task_id);
 // Returns -1 if not found.
 int32_t find_active_stream_task(const std::string& content_id, uint32_t content_type = 0x1A);
 
+// Checks whether a base game/app Title ID is already installed on PS4 (/user/app/<title_id>/app.pkg).
+bool is_title_installed(const std::string& title_id);
+
 // Legacy local .pkg install (used only if user explicitly disables stream-install mode).
 InstallResult install_local_pkg(
     const std::string& pkg_path,

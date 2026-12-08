@@ -754,7 +754,12 @@ void DownloadManager::load_queue() {
                         }
                     }
                 } else if (t.state == TaskState::Downloading || t.state == TaskState::Queued || t.state == TaskState::Installing) {
-                    if (cfg_.auto_resume_on_boot) {
+                    if (t.state == TaskState::Downloading && !t.via_proxy && t.content_type == 0x1A &&
+                        !t.title_id.empty() && pkg_installer::is_title_installed(t.title_id)) {
+                        t.state = TaskState::Installed;
+                        if (t.total_bytes > 0) t.downloaded_bytes = t.total_bytes;
+                        t.install_percent = 100;
+                    } else if (cfg_.auto_resume_on_boot) {
                         t.state = TaskState::Queued;
                         ++resumed_count;
                     } else {
@@ -974,25 +979,17 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         // Smart Direct BGFT routing:
         // If resolved URL is <=900 chars with no custom headers:
         // - Plain http:// always goes direct (even after redirects!)
-        // - Direct https:// (when enabled) is used only for explicit .pkg URLs (so extensionless
-        //   cloud APIs like Pixeldrain /api/file/xxx go cleanly through our 24 MB RAM Read-Ahead Proxy
-        //   as http://127.0.0.1:8081/stream/<id>.pkg without BGFT URL-validation rejections!).
+        // - Direct https:// (when enabled) is tried for ALL short HTTPS URLs (including extensionless
+        //   cloud links like Pixeldrain /api/file/xxx!). Because PS4 Orbis OS throttles SceBgft to
+        //   ~1 MB/s while a foreground gde app is open, Direct HTTPS lets the user CLOSE the app or
+        //   enter Rest Mode for full unthrottled official-Store speed!
+        // - If PS4 BGFT rejects the URL (TLS 1.3 / cert / error) or stalls at 0 bytes for 15s, we
+        //   transparently fall back to the 24 MB RAM Read-Ahead StreamProxy with zero user effort.
         std::string resolved = meta.final_url.empty() ? clean_url : meta.final_url;
         bool short_url = !resolved.empty() && resolved.size() <= 900;
         bool final_is_http = short_url && (resolved.rfind("http://", 0) == 0);
-        auto has_pkg_path_ext = [](const std::string& u) -> bool {
-            std::string p = u;
-            auto h = p.find('#');
-            if (h != std::string::npos) p.resize(h);
-            auto q = p.find('?');
-            if (q != std::string::npos) p.resize(q);
-            if (p.size() < 4) return false;
-            std::string tail = p.substr(p.size() - 4);
-            for (char& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            return tail == ".pkg";
-        };
-        bool final_is_https_pkg = short_url && (resolved.rfind("https://", 0) == 0) && has_pkg_path_ext(resolved);
-        bool allow_direct_https = cfg_.direct_https_bgft && final_is_https_pkg;
+        bool final_is_https = short_url && (resolved.rfind("https://", 0) == 0);
+        bool allow_direct_https = cfg_.direct_https_bgft && final_is_https;
         bool prefer_direct = !force_proxy && headers.empty() && (final_is_http || allow_direct_https);
         std::string reg_url = prefer_direct ? resolved : clean_url;
 
@@ -1074,6 +1071,9 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
         it->archive_entry_name = archive_entry_name;
         it->archive_stored_direct = archive_stored_direct;
         it->archive_data_offset = archive_data_offset;
+        it->upstream_speed_bps = 0.0;
+        it->ram_buffer_percent = -1;
+        it->ram_buffer_full = false;
 
         if (sres.already_installed) {
             it->state = TaskState::Installed;
@@ -1109,9 +1109,11 @@ void DownloadManager::process_stream_start(const std::string& task_id) {
                 push_toast(cfg_.is_arabic() ? ("فشل التثبيت المباشر: " + sres.message) : ("Stream-Install failed: " + sres.message));
             }
         } else {
+            int64_t started_ms = now_steady_ms();
             it->bgft_task_id = sres.task_id;
             it->bgft_seen_active = false;
-            it->reset_speed_samples(now_steady_ms(), 0);
+            it->stream_started_ms = started_ms;
+            it->reset_speed_samples(started_ms, 0);
             it->error_message.clear();
             if (is_archive) {
                 push_toast(cfg_.is_arabic()
@@ -1179,6 +1181,9 @@ void DownloadManager::poll_active_streams() {
                     it->downloaded_bytes = it->total_bytes;
                     it->install_percent = 100;
                     it->speed_bps = 0.0;
+                    it->upstream_speed_bps = 0.0;
+                    it->ram_buffer_percent = -1;
+                    it->ram_buffer_full = false;
                     it->bgft_task_id = -1;
                     stream_proxy_.unregister_stream(it->id);
                     pkg_installer::notify_system("Installed: " + it->title);
@@ -1186,6 +1191,9 @@ void DownloadManager::poll_active_streams() {
                 } else {
                     it->state = TaskState::Paused;
                     it->speed_bps = 0.0;
+                    it->upstream_speed_bps = 0.0;
+                    it->ram_buffer_percent = -1;
+                    it->ram_buffer_full = false;
                     it->bgft_task_id = -1;
                 }
                 need_save = true;
@@ -1195,16 +1203,26 @@ void DownloadManager::poll_active_streams() {
 
         it->bgft_seen_active = true;
 
-        if (sp.error_code != 0) {
+        bool direct_https_stalled_zero =
+            (!it->via_proxy && !it->force_proxy && !it->is_archive &&
+             it->downloaded_bytes == 0 && sp.transferred == 0 && sp.preparing_percent == 0 &&
+             it->url.rfind("https://", 0) == 0 &&
+             it->stream_started_ms > 0 && (now_ms - it->stream_started_ms) >= 15000);
+
+        if (sp.error_code != 0 || direct_https_stalled_zero) {
             // Transparent auto-fallback: if Direct BGFT (e.g. HTTPS TLS 1.3 or cert mismatch)
-            // failed before transferring any bytes, immediately retry via RAM Read-Ahead StreamProxy!
+            // failed or stalled before transferring any bytes, immediately retry via RAM Read-Ahead StreamProxy!
             if (!it->via_proxy && !it->force_proxy && !it->is_archive && it->downloaded_bytes == 0) {
                 bgft_to_cancel.push_back(ref.bgft_id);
                 it->force_proxy = true;
                 it->bgft_task_id = -1;
                 it->bgft_seen_active = false;
+                it->stream_started_ms = 0;
                 it->state = TaskState::Queued;
                 it->speed_bps = 0.0;
+                it->upstream_speed_bps = 0.0;
+                it->ram_buffer_percent = -1;
+                it->ram_buffer_full = false;
                 it->error_message.clear();
                 push_toast(cfg_.is_arabic()
                     ? ("تحويل تلقائي لبروكسي الرام السريع: " + it->title)
@@ -1219,6 +1237,9 @@ void DownloadManager::poll_active_streams() {
             it->state = TaskState::Error;
             it->error_message = buf;
             it->speed_bps = 0.0;
+            it->upstream_speed_bps = 0.0;
+            it->ram_buffer_percent = -1;
+            it->ram_buffer_full = false;
             it->bgft_task_id = -1;
             stream_proxy_.unregister_stream(it->id);
             push_toast(cfg_.is_arabic() ? ("خطأ في التثبيت المباشر: " + it->error_message) : it->error_message);
@@ -1229,6 +1250,18 @@ void DownloadManager::poll_active_streams() {
         if (sp.total > 0) it->total_bytes = sp.total;
         if (sp.transferred >= it->downloaded_bytes) {
             it->downloaded_bytes = sp.transferred;
+        }
+
+        if (it->via_proxy && pstats.ring_capacity_bytes > 0) {
+            int rpct = static_cast<int>((pstats.ring_buffered_bytes * 100ULL) / pstats.ring_capacity_bytes);
+            if (rpct > 100) rpct = 100;
+            it->ram_buffer_percent = rpct;
+            it->ram_buffer_full = pstats.ring_full;
+            it->upstream_speed_bps = pstats.upstream_speed_bps;
+        } else {
+            it->ram_buffer_percent = -1;
+            it->ram_buffer_full = false;
+            it->upstream_speed_bps = 0.0;
         }
 
         if (it->total_bytes > 0) {
@@ -1256,6 +1289,9 @@ void DownloadManager::poll_active_streams() {
             if (it->total_bytes > 0) it->downloaded_bytes = it->total_bytes;
             it->install_percent = 100;
             it->speed_bps = 0.0;
+            it->upstream_speed_bps = 0.0;
+            it->ram_buffer_percent = -1;
+            it->ram_buffer_full = false;
             it->bgft_task_id = -1;
             stream_proxy_.unregister_stream(it->id);
             pkg_installer::notify_system("Installed: " + it->title);

@@ -960,10 +960,21 @@ void AppUI::render_downloads_tab(uint32_t) {
                             " (" + std::to_string(tasks.size()) + ")";
     draw_text(F_MD, hdr_title, cfg_.is_arabic() ? (x0 + w0 - 22) : (x0 + 22), y0 + 14, theme::TEXT_PRIMARY, cfg_.is_arabic() ? 2 : 0);
 
-    std::string resume_badge = cfg_.stream_install
-        ? tr("تثبيت أثناء التحميل • بدون ضعف المساحة", "Installs While Downloading • 1x Space")
-        : tr("يدعم الاستئناف تلقائياً بعد إطفاء الجهاز", "Auto-Resumes After Power Off");
-    draw_pill(cfg_.is_arabic() ? (x0 + 18) : (x0 + w0 - 410), y0 + 11, 392, 36, {18, 42, 30, 230}, theme::ACCENT_DIM, F_XS, resume_badge, theme::ACCENT_BRIGHT);
+    bool has_direct_bgft = false;
+    for (const auto& t : tasks) {
+        if (t.stream_mode && !t.via_proxy && t.state == TaskState::Downloading) {
+            has_direct_bgft = true;
+            break;
+        }
+    }
+    std::string resume_badge = has_direct_bgft
+        ? tr("تثبيت مباشر نشط • أغلق التطبيق (PS) للسرعة القصوى!", "Direct BGFT Active • Close App (PS) for MAX Speed!")
+        : (cfg_.stream_install
+            ? tr("تثبيت أثناء التحميل • بدون ضعف المساحة", "Installs While Downloading • 1x Space")
+            : tr("يدعم الاستئناف تلقائياً بعد إطفاء الجهاز", "Auto-Resumes After Power Off"));
+    draw_pill(cfg_.is_arabic() ? (x0 + 18) : (x0 + w0 - 460), y0 + 11, 442, 36,
+              has_direct_bgft ? SDL_Color{22, 68, 42, 245} : SDL_Color{18, 42, 30, 230},
+              has_direct_bgft ? theme::ACCENT : theme::ACCENT_DIM, F_XS, resume_badge, theme::ACCENT_BRIGHT);
 
     const int list_y = y0 + 74;
     if (tasks.empty()) {
@@ -1057,9 +1068,18 @@ void AppUI::render_downloads_tab(uint32_t) {
             if (t.is_archive) {
                 left_meta += "   •   BGFT 1x (Archive)";
             } else if (t.via_proxy) {
-                left_meta += "   •   BGFT 1x (RAM Proxy)";
+                if (t.state == TaskState::Downloading && t.ram_buffer_percent >= 0) {
+                    left_meta += "   •   RAM " + std::to_string(t.ram_buffer_percent) + "%";
+                    if (t.ram_buffer_full) {
+                        left_meta += " FULL (OS BGFT Cap)";
+                    } else if (t.upstream_speed_bps > 1.0) {
+                        left_meta += " • Net " + config::format_bytes(static_cast<uint64_t>(t.upstream_speed_bps)) + "/s";
+                    }
+                } else {
+                    left_meta += "   •   BGFT 1x (RAM Proxy)";
+                }
             } else {
-                left_meta += "   •   BGFT 1x (Direct — Close App / Rest Mode = MAX)";
+                left_meta += "   •   Direct BGFT (Close App / Rest Mode = MAX)";
             }
         } else if (t.supports_range && t.state != TaskState::Installed) {
             left_meta += "   •   HTTP Range";

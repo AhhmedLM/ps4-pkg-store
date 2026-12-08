@@ -1225,6 +1225,17 @@ int32_t find_active_stream_task(const std::string& content_id, uint32_t content_
 #endif
 }
 
+bool is_title_installed(const std::string& title_id) {
+    if (title_id.empty()) return false;
+#if defined(__PS4__) || defined(__ORBIS__)
+    struct stat st{};
+    std::string app_pkg = "/user/app/" + title_id + "/app.pkg";
+    return (::stat(app_pkg.c_str(), &st) == 0 && st.st_size > 0);
+#else
+    return false;
+#endif
+}
+
 InstallResult install_local_pkg(
     const std::string& pkg_path,
     const std::string& display_title,

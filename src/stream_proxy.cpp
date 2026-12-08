@@ -33,6 +33,27 @@ int64_t steady_now_ms() {
     ).count();
 }
 
+// Gracefully negotiates the largest socket buffer the OS kernel accepts (PS4 FreeBSD
+// may cap kern.ipc.maxsockbuf below 512 KB, causing a single 512 KB call to fail silently).
+void set_socket_buf_cascade(int fd, int optname) {
+    static constexpr int kSizes[] = {512 * 1024, 256 * 1024, 128 * 1024};
+    for (int sz : kSizes) {
+        if (setsockopt(fd, SOL_SOCKET, optname, &sz, sizeof(sz)) == 0) {
+            return;
+        }
+    }
+}
+
+int curl_upstream_sockopt_cb(void*, curl_socket_t curlfd, curlsocktype purpose) {
+    if (purpose == CURLSOCKTYPE_IPCXN) {
+        int fd = static_cast<int>(curlfd);
+        set_socket_buf_cascade(fd, SO_RCVBUF);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+    return CURL_SOCKOPT_OK;
+}
+
 bool send_all(int fd, const void* data, size_t len) {
     const auto* ptr = static_cast<const uint8_t*>(data);
     size_t sent = 0;
@@ -550,6 +571,12 @@ public:
             size_t take = std::min(len, avail);
             std::memcpy(dst, head_cache_.data() + offset, take);
             out_read = take;
+            uint64_t read_end = offset + out_read;
+            if (offset <= seq_cursor_ + kSmallWaitAhead && read_end > seq_cursor_) {
+                seq_cursor_ = read_end;
+                advance_floor_locked();
+                cv_.notify_all();
+            }
             return ReadStatus::Ok;
         }
 
@@ -608,6 +635,12 @@ public:
             size_t take = std::min(len, avail);
             std::memcpy(dst, head_cache_.data() + offset, take);
             out_read = take;
+            uint64_t read_end = offset + out_read;
+            if (offset <= seq_cursor_ + kSmallWaitAhead && read_end > seq_cursor_) {
+                seq_cursor_ = read_end;
+                advance_floor_locked();
+                cv_.notify_all();
+            }
             return ReadStatus::Ok;
         }
         if (offset >= win_start_ && offset < win_end_) {
@@ -629,6 +662,27 @@ public:
         return ReadStatus::Error;
     }
 
+    struct Telemetry {
+        double upstream_speed_bps = 0.0;
+        uint64_t buffered_ahead = 0;
+        uint64_t ahead_capacity = 0;
+        bool ring_full = false;
+    };
+
+    Telemetry telemetry() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        Telemetry t;
+        uint64_t cap = (ring_cap_ > keep_behind_) ? (ring_cap_ - keep_behind_) : ring_cap_;
+        uint64_t ahead = (win_end_ > seq_cursor_) ? (win_end_ - seq_cursor_) : 0;
+        if (ahead > cap && cap > 0) ahead = cap;
+        t.buffered_ahead = ahead;
+        t.ahead_capacity = cap;
+        t.ring_full = writer_throttled_by_ring_ || (cap > 0 && ahead * 100ULL >= cap * 90ULL);
+        int64_t age_ms = steady_now_ms() - upstream_last_ms_;
+        t.upstream_speed_bps = (upstream_last_ms_ > 0 && age_ms <= 2500) ? upstream_speed_bps_ : 0.0;
+        return t;
+    }
+
     std::string last_error() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return error_;
@@ -643,6 +697,8 @@ private:
         bool checked_http = false;
         bool http_error = false;
         long http_code = 0;
+        uint64_t window_bytes = 0;
+        int64_t window_start_ms = 0;
     };
 
     void advance_floor_locked() {
@@ -673,6 +729,7 @@ private:
 
         if (!uctx->checked_http) {
             uctx->checked_http = true;
+            uctx->window_start_ms = steady_now_ms();
             curl_easy_getinfo(uctx->curl, CURLINFO_RESPONSE_CODE, &uctx->http_code);
             if (uctx->http_code >= 400) {
                 uctx->http_error = true;
@@ -701,11 +758,18 @@ private:
         while (pos < len) {
             std::unique_lock<std::mutex> lk(self->mtx_);
             self->advance_floor_locked();
-            self->cv_.wait(lk, [&]() {
-                if (self->stopped_ || self->seek_requested_) return true;
-                self->advance_floor_locked();
-                return (self->win_end_ - self->win_start_) < self->ring_cap_;
-            });
+            if ((self->win_end_ - self->win_start_) >= self->ring_cap_) {
+                self->writer_throttled_by_ring_ = true;
+                self->cv_.wait(lk, [&]() {
+                    if (self->stopped_ || self->seek_requested_) return true;
+                    self->advance_floor_locked();
+                    return (self->win_end_ - self->win_start_) < self->ring_cap_;
+                });
+                self->writer_throttled_by_ring_ = false;
+                // Reset upstream speed window after blocking on a full ring so speed reflects true network rate
+                uctx->window_bytes = 0;
+                uctx->window_start_ms = steady_now_ms();
+            }
 
             if (self->stopped_ || self->seek_requested_) {
                 return 0; // Cleanly abort curl transfer to stop or seek
@@ -749,6 +813,19 @@ private:
 
             self->win_end_ += take;
             pos += take;
+
+            uctx->window_bytes += take;
+            int64_t now_ms = steady_now_ms();
+            int64_t dt_ms = now_ms - uctx->window_start_ms;
+            if (dt_ms >= 250) {
+                double inst = static_cast<double>(uctx->window_bytes) / (dt_ms / 1000.0);
+                self->upstream_speed_bps_ = (self->upstream_speed_bps_ > 0.0)
+                    ? (self->upstream_speed_bps_ * 0.65 + inst * 0.35)
+                    : inst;
+                self->upstream_last_ms_ = now_ms;
+                uctx->window_bytes = 0;
+                uctx->window_start_ms = now_ms;
+            }
             self->cv_.notify_all();
         }
         return bytes;
@@ -838,6 +915,7 @@ private:
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 512L * 1024L);
+            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, curl_upstream_sockopt_cb);
             curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
             curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
@@ -933,6 +1011,9 @@ private:
     bool eof_ = false;
     bool failed_ = false;
     bool stopped_ = false;
+    bool writer_throttled_by_ring_ = false;
+    double upstream_speed_bps_ = 0.0;
+    int64_t upstream_last_ms_ = 0;
     std::string error_;
 
     thread_util::JoinableThread worker_;
@@ -1255,15 +1336,26 @@ bool StreamProxy::is_proxied(const std::string& id) const {
 }
 
 StreamStats StreamProxy::stats_for(const std::string& id) const {
-    std::lock_guard<std::mutex> lk(mtx_);
     StreamStats st;
-    auto it = entries_.find(id);
-    if (it != entries_.end()) {
-        st.bytes_streamed = it->second.bytes_streamed;
-        st.active_connections = it->second.active_connections;
-        int64_t age_ms = steady_now_ms() - it->second.last_activity_ms;
-        // Never report a stale frozen burst speed once transfer pauses or finishes!
-        st.speed_bps = (it->second.last_activity_ms > 0 && age_ms <= 2000) ? it->second.speed_bps : 0.0;
+    std::shared_ptr<PkgReadAheadSession> sess;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(id);
+        if (it != entries_.end()) {
+            st.bytes_streamed = it->second.bytes_streamed;
+            st.active_connections = it->second.active_connections;
+            int64_t age_ms = steady_now_ms() - it->second.last_activity_ms;
+            // Never report a stale frozen burst speed once transfer pauses or finishes!
+            st.speed_bps = (it->second.last_activity_ms > 0 && age_ms <= 2000) ? it->second.speed_bps : 0.0;
+            sess = it->second.pkg_session;
+        }
+    }
+    if (sess) {
+        auto tel = sess->telemetry();
+        st.upstream_speed_bps = tel.upstream_speed_bps;
+        st.ring_buffered_bytes = tel.buffered_ahead;
+        st.ring_capacity_bytes = tel.ahead_capacity;
+        st.ring_full = tel.ring_full;
     }
     return st;
 }
@@ -1288,10 +1380,8 @@ void StreamProxy::accept_loop() {
 
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        int sndbuf = 512 * 1024;
-        int rcvbuf = 256 * 1024;
-        setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        set_socket_buf_cascade(cfd, SO_SNDBUF);
+        set_socket_buf_cascade(cfd, SO_RCVBUF);
 #ifdef SO_NOSIGPIPE
         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
@@ -1709,6 +1799,7 @@ bool StreamProxy::serve_stream_direct_curl(
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 512L * 1024L);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, curl_upstream_sockopt_cb);
     curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);

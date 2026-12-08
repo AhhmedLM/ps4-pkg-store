@@ -729,10 +729,23 @@ int main() {
         assert(total_connects == 1);
         assert(srv.total_requests() == 1);
 
+        // Verify live RAM ring telemetry is reported cleanly
+        StreamStats st = proxy.stats_for("ram_test");
+        assert(st.ring_capacity_bytes > 0);
+
+        // Verify extensionless short HTTPS URLs can use Direct HTTPS BGFT when enabled
+        bool https_via_proxy = true;
+        std::string direct_https_url = proxy.register_stream(
+            "https_extless", "https://example.com/api/file/yKxQIVCDrr", "game.pkg",
+            1024ULL * 1024 * 1024, std::string(64, '0'), {}, true, &https_via_proxy, {}, true
+        );
+        assert(!https_via_proxy);
+        assert(direct_https_url == "https://example.com/api/file/yKxQIVCDrr");
+
         curl_easy_cleanup(c);
         proxy.stop();
         srv.stop();
-        std::cout << "[PASS] RAM Read-Ahead + HTTP/1.1 Keep-Alive (18 Range requests -> 1 upstream request, 1 loopback socket!)\n";
+        std::cout << "[PASS] RAM Read-Ahead + HTTP/1.1 Keep-Alive + Telemetry + Extensionless Direct HTTPS\n";
     }
 
     // 12. Test Honest Rolling BGFT Speed Meter (No Stale 14 MB/s Freeze on Stall!)

@@ -52,6 +52,10 @@ struct DownloadTask {
     uint64_t downloaded_bytes = 0;
     uint64_t total_bytes = 0;
     double speed_bps = 0.0;
+    double upstream_speed_bps = 0.0;
+    int ram_buffer_percent = -1;  // 0..100 when RAM Read-Ahead Proxy is active, -1 otherwise
+    bool ram_buffer_full = false; // True when RAM ring is full and waiting on PS4 BGFT to drain
+    int64_t stream_started_ms = 0;
     int install_percent = 0;
     int retry_count = 0;
     bool supports_range = true;

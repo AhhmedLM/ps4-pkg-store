@@ -20,6 +20,10 @@ class PkgReadAheadSession;
 struct StreamStats {
     uint64_t bytes_streamed = 0;
     double speed_bps = 0.0;
+    double upstream_speed_bps = 0.0;
+    uint64_t ring_buffered_bytes = 0;
+    uint64_t ring_capacity_bytes = 0;
+    bool ring_full = false;
     int active_connections = 0;
 };
 
